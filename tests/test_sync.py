@@ -5,6 +5,8 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 
 sync = importlib.import_module("intake_skill.sync")
 
@@ -56,3 +58,49 @@ def test_sync_date_filter_limits_plan_to_one_day(tmp_path) -> None:
     assert len(summary["items"]) == 1
     assert "may12.m4a" in summary["items"][0]["source"]
     assert "may13.m4a" not in summary["items"][0]["source"]
+
+
+def test_sync_prefers_voice_memos_filename_timestamp(tmp_path) -> None:
+    source = tmp_path / "source"
+    data = tmp_path / "data"
+    source.mkdir()
+    audio = source / "20260607 103111-C415E273.m4a"
+    write_recording(audio, datetime(2026, 6, 7, 19, 32))
+
+    summary = sync.sync_voice_memos(source, data, dry_run=True, day="20260607")
+
+    assert summary["counts"]["copy"] == 1
+    assert summary["items"][0]["destination"].endswith("data/20260607/20260607_1031_watch.m4a")
+
+
+def test_sync_orders_voice_memos_by_recording_timestamp(tmp_path) -> None:
+    source = tmp_path / "source"
+    data = tmp_path / "data"
+    source.mkdir()
+    later = source / "20260607 182408-B08AE112.m4a"
+    earlier = source / "20260607 111745-11CF1950.m4a"
+    write_recording(later, datetime(2026, 6, 7, 19, 35))
+    write_recording(earlier, datetime(2026, 6, 7, 19, 39))
+
+    summary = sync.sync_voice_memos(source, data, dry_run=True, day="20260607")
+
+    assert [Path(item["destination"]).name for item in summary["items"]] == [
+        "20260607_1117_watch.m4a",
+        "20260607_1824_watch.m4a",
+    ]
+
+
+def test_discover_voice_memos_reports_unreadable_source(monkeypatch, tmp_path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    original_iterdir = Path.iterdir
+
+    def fake_iterdir(path: Path):
+        if path == source:
+            raise PermissionError("Operation not permitted")
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+
+    with pytest.raises(PermissionError, match="Grant Full Disk Access"):
+        sync.discover_voice_memos(source)

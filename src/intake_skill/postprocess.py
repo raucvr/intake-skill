@@ -73,6 +73,7 @@ def run_mock_postprocess(data_dir: Path, day: str) -> dict[str, object]:
 def build_codex_prompt(data_dir: Path, day: str, template_path: Path | None = None) -> str:
     directory = data_dir / day
     transcript = directory / f"transcript_{day}.csv"
+    transcript_metadata = directory / f"transcript_{day}.meta.json"
     daily_md = directory / f"daily_{day}.md"
     daily_html = directory / f"daily_{day}.html"
     meetings_dir = directory / "meetings"
@@ -88,6 +89,7 @@ def build_codex_prompt(data_dir: Path, day: str, template_path: Path | None = No
             "## File-Response Driver",
             f"Day: {day}",
             f"Input transcript CSV: {transcript}",
+            f"Input transcript metadata JSON: {transcript_metadata}",
             f"Daily Markdown output: {daily_md}",
             f"Daily HTML output: {daily_html}",
             f"Meeting notes directory: {meetings_dir}",
@@ -98,7 +100,7 @@ def build_codex_prompt(data_dir: Path, day: str, template_path: Path | None = No
             "- Do not invent facts, participants, decisions, or action items absent from the transcript.",
             "- Keep all outputs within the exact files and directory listed above.",
             "",
-            "Read the transcript CSV, generate the Markdown report first, generate HTML from that Markdown, and write meeting notes under the meetings directory.",
+            "Read the transcript CSV and, if it exists, the transcript metadata JSON. Generate the Markdown report first, generate HTML from that Markdown, and write meeting notes under the meetings directory.",
         ]
     )
 

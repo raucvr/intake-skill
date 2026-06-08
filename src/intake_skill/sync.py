@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 
 
 SUPPORTED_EXTENSIONS = {".m4a", ".qta"}
+VOICE_MEMO_STAMP = re.compile(r"^(?P<date>\d{8}) (?P<time>\d{6})-[A-Za-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -19,7 +21,33 @@ class SyncItem:
     reason: str
 
 
+def voice_memos_permission_message(source_dir: Path) -> str:
+    return (
+        f"cannot read Voice Memos source directory: {source_dir}. "
+        "Grant Full Disk Access or Files and Folders access to the app/terminal running Intake Skill, then rerun sync."
+    )
+
+
+def check_source_readable(source_dir: Path) -> dict[str, object]:
+    if not source_dir.exists():
+        return {"exists": False, "readable": False, "error": None}
+    try:
+        _ = next(iter(source_dir.iterdir()), None)
+    except PermissionError as exc:
+        return {"exists": True, "readable": False, "error": voice_memos_permission_message(source_dir)}
+    return {"exists": True, "readable": True, "error": None}
+
+
+def ensure_source_readable(source_dir: Path) -> None:
+    status = check_source_readable(source_dir)
+    if status["exists"] and not status["readable"]:
+        raise PermissionError(str(status["error"]))
+
+
 def recording_timestamp(path: Path) -> datetime:
+    match = VOICE_MEMO_STAMP.match(path.stem)
+    if match:
+        return datetime.strptime(f"{match.group('date')}{match.group('time')}", "%Y%m%d%H%M%S")
     return datetime.fromtimestamp(path.stat().st_mtime)
 
 
@@ -37,8 +65,9 @@ def destination_for(source: Path, data_dir: Path) -> Path:
 def discover_voice_memos(source_dir: Path) -> list[Path]:
     if not source_dir.exists():
         return []
+    ensure_source_readable(source_dir)
     files = [path for path in source_dir.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS]
-    return sorted(files, key=lambda item: (item.stat().st_mtime, str(item)))
+    return sorted(files, key=lambda item: (recording_timestamp(item), str(item)))
 
 
 def build_sync_plan(source_dir: Path, data_dir: Path, day: str | None = None) -> list[SyncItem]:

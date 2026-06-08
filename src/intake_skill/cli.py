@@ -2,23 +2,40 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import __version__
-from .asr import run_asr
+from .archive import DEFAULT_CLOUD_DAYS, DEFAULT_HOT_DAYS, archive_day, run_retention
+from .asr import audio_files_for_day, run_asr
 from .audio import make_sample_audio
-from .config import DEFAULT_SOURCE_DIR, load_config
-from .cron import append_cron
+from .config import DEFAULT_GMAIL_CREDENTIALS, DEFAULT_GMAIL_TOKEN, DEFAULT_SMTP_KEYCHAIN_SERVICE, DEFAULT_SOURCE_DIR, load_config
+from .cron import append_cron, replace_managed_email_cron
 from .dashboard import serve_dashboard
+from .gmail_delivery import email_daily, gmail_auth, store_smtp_app_password
 from .postprocess import run_postprocess
-from .sync import sync_voice_memos
+from .sync import check_source_readable, sync_voice_memos
 
 
 def today() -> str:
     return datetime.now().strftime("%Y%m%d")
+
+
+def resolve_day(value: str | None, now: datetime | None = None) -> str | None:
+    if value is None:
+        return None
+    current = now or datetime.now()
+    normalized = value.strip().lower()
+    if normalized == "today":
+        return current.strftime("%Y%m%d")
+    if normalized == "yesterday":
+        return (current - timedelta(days=1)).strftime("%Y%m%d")
+    if len(normalized) == 8 and normalized.isdigit():
+        return normalized
+    raise ValueError("date must be YYYYMMDD, today, or yesterday")
 
 
 def json_print(payload: dict[str, object]) -> None:
@@ -29,6 +46,7 @@ def add_common_paths(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source", default=None, help=f"Voice Memos source directory. Default: {DEFAULT_SOURCE_DIR}")
     parser.add_argument("--data-dir", default=None, help="Local intake data directory. Default: ./data")
     parser.add_argument("--repo-root", default=None, help="Repository root. Default: installed package repository root")
+    parser.add_argument("--archive-dir", default=None, help="iCloud Drive archive directory. Default: ~/Library/Mobile Documents/com~apple~CloudDocs/IntakeSkillArchive/")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,31 +59,76 @@ def build_parser() -> argparse.ArgumentParser:
 
     sync = subparsers.add_parser("sync", help="Copy or convert Voice Memos into dated intake folders")
     add_common_paths(sync)
-    sync.add_argument("--date", default=None, help="Limit sync to recordings from one day as YYYYMMDD")
+    sync.add_argument("--date", default=None, help="Limit sync to one day as YYYYMMDD, today, or yesterday")
     sync.add_argument("--dry-run", action="store_true", help="Plan sync without writing files")
 
     asr = subparsers.add_parser("asr", help="Transcribe one day of synced audio")
     add_common_paths(asr)
-    asr.add_argument("--date", default=today(), help="Day to transcribe as YYYYMMDD")
+    asr.add_argument("--date", default="today", help="Day to transcribe as YYYYMMDD, today, or yesterday")
     asr.add_argument("--engine", choices=["mock", "mlx"], default="mlx")
+    asr.add_argument("--language", default="auto", help="ASR language hint: auto or a Qwen language name/code such as Chinese, English, or Japanese")
     asr.add_argument("--mock-text", default=None, help="Use this exact content for each mock transcript row")
 
     post = subparsers.add_parser("postprocess", help="Generate daily reports from a transcript")
     add_common_paths(post)
-    post.add_argument("--date", default=today(), help="Day to postprocess as YYYYMMDD")
+    post.add_argument("--date", default="today", help="Day to postprocess as YYYYMMDD, today, or yesterday")
     post.add_argument("--engine", choices=["mock", "codex"], default="codex")
 
     run_day = subparsers.add_parser("run-day", help="Run sync, ASR, and postprocess for one day")
     add_common_paths(run_day)
-    run_day.add_argument("--date", default=today(), help="Day to process as YYYYMMDD")
+    run_day.add_argument("--date", default="today", help="Day to process as YYYYMMDD, today, or yesterday")
     run_day.add_argument("--asr-engine", choices=["mock", "mlx"], default="mlx")
+    run_day.add_argument("--asr-language", default="auto", help="ASR language hint: auto or a Qwen language name/code such as Chinese, English, or Japanese")
     run_day.add_argument("--postprocess-engine", choices=["mock", "codex"], default="codex")
     run_day.add_argument("--mock-text", default=None, help="Use this exact content for mock ASR during run-day")
     run_day.add_argument("--dry-run-sync", action="store_true", help="Plan sync only; ASR and postprocess still run against existing data")
 
+    archive = subparsers.add_parser("archive-day", help="Archive one processed day to iCloud Drive")
+    add_common_paths(archive)
+    archive.add_argument("--date", default="today", help="Day to archive as YYYYMMDD, today, or yesterday")
+    archive.add_argument("--dry-run", action="store_true", help="Plan archive without writing files")
+
+    retention = subparsers.add_parser("retention", help="Apply or preview local/cloud audio retention")
+    add_common_paths(retention)
+    mode = retention.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="Plan retention without deleting files")
+    mode.add_argument("--apply", action="store_true", help="Delete eligible local audio and expired cloud archives")
+    retention.add_argument("--hot-days", type=int, default=DEFAULT_HOT_DAYS, help="Local audio hot retention days")
+    retention.add_argument("--cloud-days", type=int, default=DEFAULT_CLOUD_DAYS, help="Cloud archive retention days")
+
     cron = subparsers.add_parser("install-cron", help="Set up the optional nightly run")
     add_common_paths(cron)
     cron.add_argument("--dry-run", action="store_true")
+
+    gmail = subparsers.add_parser("gmail-auth", help="Authorize Gmail sending for Daily Intake delivery")
+    gmail.add_argument("--credentials", default=None, help=f"OAuth desktop credentials JSON. Default: {DEFAULT_GMAIL_CREDENTIALS}")
+    gmail.add_argument("--token", default=None, help=f"OAuth token output path. Default: {DEFAULT_GMAIL_TOKEN}")
+
+    email = subparsers.add_parser("email-daily", help="Send one Daily Intake HTML report through Gmail")
+    add_common_paths(email)
+    email.add_argument("--date", default="today", help="Day to email as YYYYMMDD, today, or yesterday")
+    email.add_argument("--to", default=None, help="Recipient email address. Default: INTAKE_GMAIL_TO")
+    email.add_argument("--from-email", default=None, help="From header. Default: INTAKE_GMAIL_FROM or recipient")
+    email.add_argument("--token", default=None, help=f"OAuth token path. Default: {DEFAULT_GMAIL_TOKEN}")
+    email.add_argument("--transport", choices=["gmail-api", "smtp"], default="gmail-api", help="Email transport. Default: gmail-api")
+    email.add_argument("--smtp-user", default=None, help="Gmail SMTP login email. Default: INTAKE_SMTP_USER")
+    email.add_argument("--smtp-keychain-service", default=DEFAULT_SMTP_KEYCHAIN_SERVICE, help="macOS Keychain service for the SMTP app password")
+    email.add_argument("--dry-run", action="store_true", help="Plan the email without calling Gmail")
+
+    smtp = subparsers.add_parser("smtp-auth", help="Store a Gmail SMTP app password in macOS Keychain")
+    smtp.add_argument("--user", required=True, help="Gmail address that owns the app password")
+    smtp.add_argument("--keychain-service", default=DEFAULT_SMTP_KEYCHAIN_SERVICE, help="macOS Keychain service name")
+    smtp.add_argument("--password-stdin", action="store_true", help="Read the app password from stdin")
+
+    email_cron = subparsers.add_parser("install-email-cron", help="Set up the optional 08:00 Daily Intake email")
+    add_common_paths(email_cron)
+    email_cron.add_argument("--to", default=None, help="Recipient email address. Default: INTAKE_GMAIL_TO")
+    email_cron.add_argument("--from-email", default=None, help="From header. Default: INTAKE_GMAIL_FROM or recipient")
+    email_cron.add_argument("--transport", choices=["gmail-api", "smtp"], default="gmail-api", help="Email transport. Default: gmail-api")
+    email_cron.add_argument("--smtp-user", default=None, help="Gmail SMTP login email. Default: INTAKE_SMTP_USER")
+    email_cron_mode = email_cron.add_mutually_exclusive_group(required=True)
+    email_cron_mode.add_argument("--dry-run", action="store_true")
+    email_cron_mode.add_argument("--apply", action="store_true")
 
     dashboard = subparsers.add_parser("dashboard", help="Serve a local read-only monitoring dashboard")
     add_common_paths(dashboard)
@@ -79,44 +142,148 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_root: str | None = None) -> dict[str, object]:
-    config = load_config(source, data_dir, repo_root)
+def _archive_dir_explicit(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "archive_dir", None) or os.environ.get("INTAKE_ARCHIVE_DIR"))
+
+
+def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_root: str | None = None, archive_dir: str | None = None) -> dict[str, object]:
+    config = load_config(source, data_dir, repo_root, archive_dir)
     data_parent = config.data_dir if config.data_dir.exists() else config.data_dir.parent
+    archive_parent = config.archive_dir if config.archive_dir.exists() else config.archive_dir.parent
+    source_access = check_source_readable(config.source_dir)
     checks = {
         "source_exists": config.source_dir.exists(),
+        "source_readable": bool(source_access["readable"]),
         "source_is_voice_memos_default": str(config.source_dir) == str(Path(DEFAULT_SOURCE_DIR).expanduser().resolve()),
         "data_parent_exists": data_parent.exists(),
+        "archive_parent_exists": archive_parent.exists(),
+        "archive_dir_exists": config.archive_dir.exists(),
+        "gmail_to_configured": bool(config.gmail_to),
+        "gmail_credentials_exists": config.gmail_credentials.exists(),
+        "gmail_token_exists": config.gmail_token.exists(),
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "say_available": shutil.which("say") is not None,
         "codex_available": shutil.which("codex") is not None,
     }
     return {
         "command": "doctor",
-        "status": "ok" if checks["data_parent_exists"] else "warning",
+        "status": "ok" if checks["data_parent_exists"] and checks["archive_parent_exists"] and checks["source_readable"] else "warning",
         "repo_root": str(config.repo_root),
         "source_dir": str(config.source_dir),
+        "source_error": source_access["error"],
         "data_dir": str(config.data_dir),
+        "archive_dir": str(config.archive_dir),
+        "gmail_credentials": str(config.gmail_credentials),
+        "gmail_token": str(config.gmail_token),
         "checks": checks,
     }
 
 
+def _archive_step(config, day: str, archive_dir_explicit: bool) -> dict[str, object]:
+    try:
+        return archive_day(config.data_dir, day, config.archive_dir, dry_run=False, require_archive_parent=not archive_dir_explicit)
+    except Exception as exc:
+        return {"command": "archive-day", "status": "warning", "day": day, "error": str(exc), "archive_dir": str(config.archive_dir)}
+
+
+def _retention_step(config, archive_summary: dict[str, object]) -> dict[str, object]:
+    if archive_summary.get("status") != "verified":
+        return {"command": "retention", "status": "skipped", "reason": "archive did not verify"}
+    return run_retention(
+        config.data_dir,
+        config.source_dir,
+        config.archive_dir,
+        config.repo_root / "logs",
+        dry_run=False,
+    )
+
+
 def run(args: argparse.Namespace) -> dict[str, object]:
-    config = load_config(args.source, args.data_dir, args.repo_root)
+    config = load_config(
+        getattr(args, "source", None),
+        getattr(args, "data_dir", None),
+        getattr(args, "repo_root", None),
+        getattr(args, "archive_dir", None),
+    )
     if args.command == "doctor":
-        return doctor_payload(args.source, args.data_dir, args.repo_root)
+        return doctor_payload(args.source, args.data_dir, args.repo_root, args.archive_dir)
     if args.command == "sync":
-        return sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run, day=args.date)
+        day = resolve_day(args.date)
+        return sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run, day=day)
     if args.command == "asr":
-        return run_asr(config.data_dir, args.date, engine=args.engine, mock_text=args.mock_text)
+        day = resolve_day(args.date)
+        if day is None:
+            raise ValueError("asr requires a day")
+        return run_asr(config.data_dir, day, engine=args.engine, mock_text=args.mock_text, language=args.language)
     if args.command == "postprocess":
-        return run_postprocess(config.data_dir, args.date, engine=args.engine)
+        day = resolve_day(args.date)
+        if day is None:
+            raise ValueError("postprocess requires a day")
+        return run_postprocess(config.data_dir, day, engine=args.engine)
     if args.command == "run-day":
-        sync_summary = sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run_sync, day=args.date)
-        asr_summary = run_asr(config.data_dir, args.date, engine=args.asr_engine, mock_text=args.mock_text)
-        post_summary = run_postprocess(config.data_dir, args.date, engine=args.postprocess_engine)
-        return {"command": "run-day", "day": args.date, "steps": [sync_summary, asr_summary, post_summary]}
+        day = resolve_day(args.date)
+        if day is None:
+            raise ValueError("run-day requires a day")
+        sync_summary = sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run_sync, day=day)
+        if not audio_files_for_day(config.data_dir, day):
+            skipped = {"command": "skip", "status": "skipped", "day": day, "reason": "no audio files for day", "audio_count": 0}
+            return {"command": "run-day", "day": day, "steps": [sync_summary, skipped]}
+        asr_summary = run_asr(config.data_dir, day, engine=args.asr_engine, mock_text=args.mock_text, language=args.asr_language)
+        post_summary = run_postprocess(config.data_dir, day, engine=args.postprocess_engine)
+        archive_summary = _archive_step(config, day, _archive_dir_explicit(args))
+        retention_summary = _retention_step(config, archive_summary)
+        return {"command": "run-day", "day": day, "steps": [sync_summary, asr_summary, post_summary, archive_summary, retention_summary]}
+    if args.command == "archive-day":
+        day = resolve_day(args.date)
+        if day is None:
+            raise ValueError("archive-day requires a day")
+        return archive_day(config.data_dir, day, config.archive_dir, dry_run=args.dry_run, require_archive_parent=not _archive_dir_explicit(args))
+    if args.command == "retention":
+        return run_retention(
+            config.data_dir,
+            config.source_dir,
+            config.archive_dir,
+            config.repo_root / "logs",
+            dry_run=not args.apply,
+            hot_days=args.hot_days,
+            cloud_days=args.cloud_days,
+        )
     if args.command == "install-cron":
         return append_cron(config.repo_root, dry_run=args.dry_run)
+    if args.command == "gmail-auth":
+        credentials = Path(args.credentials).expanduser().resolve() if args.credentials else config.gmail_credentials
+        token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
+        return gmail_auth(credentials, token)
+    if args.command == "email-daily":
+        day = resolve_day(args.date)
+        if day is None:
+            raise ValueError("email-daily requires a day")
+        token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
+        return email_daily(
+            config.data_dir,
+            day,
+            to_email=args.to or config.gmail_to,
+            from_email=args.from_email or config.gmail_from,
+            token_path=token,
+            transport=args.transport,
+            smtp_user=args.smtp_user or config.smtp_user,
+            smtp_keychain_service=args.smtp_keychain_service or config.smtp_keychain_service,
+            dry_run=args.dry_run,
+        )
+    if args.command == "smtp-auth":
+        if not args.password_stdin:
+            raise ValueError("smtp-auth requires --password-stdin")
+        password = sys.stdin.read()
+        return store_smtp_app_password(args.user, password, args.keychain_service)
+    if args.command == "install-email-cron":
+        return replace_managed_email_cron(
+            config.repo_root,
+            dry_run=args.dry_run,
+            to_email=args.to or config.gmail_to,
+            from_email=args.from_email or config.gmail_from,
+            transport=args.transport,
+            smtp_user=args.smtp_user or config.smtp_user,
+        )
     if args.command == "dashboard":
         server = serve_dashboard(args.host, args.port, config=config)
         return {"command": "dashboard", "url": server.url}

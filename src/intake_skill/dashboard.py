@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import ClassVar, cast
 from urllib.parse import urlparse
 
+from .archive import DEFAULT_CLOUD_DAYS, DEFAULT_HOT_DAYS, archive_status, latest_cleanup_candidate_files, run_retention
 from .asr import transcript_path
 from .config import IntakeConfig, load_config
-from .cron import CRON_MARKER, cron_line, legacy_unmanaged_cron_lines, managed_cron_lines, read_current_crontab, remove_managed_cron, replace_managed_cron
+from .cron import CRON_MARKER, DEFAULT_SCHEDULE_TIME, cron_line, legacy_unmanaged_cron_lines, managed_cron_lines, read_current_crontab, remove_managed_cron, replace_managed_cron
 from .sync import build_sync_plan
 
 
@@ -242,6 +243,26 @@ def cleanup_tmp(config: IntakeConfig) -> dict[str, object]:
     return {"ok": True, "removed_entries": removed_entries, "removed_bytes": removed_bytes}
 
 
+def apply_retention(config: IntakeConfig) -> dict[str, object]:
+    return {"ok": True, **run_retention(config.data_dir, config.source_dir, config.archive_dir, config.repo_root / "logs", dry_run=False)}
+
+
+def open_archive_dir(config: IntakeConfig) -> dict[str, object]:
+    if not config.archive_dir.exists():
+        return {"ok": False, "error": f"archive directory does not exist: {config.archive_dir}"}
+    subprocess.run(["open", str(config.archive_dir)], check=True)
+    return {"ok": True, "path": str(config.archive_dir)}
+
+
+def open_cleanup_candidates(config: IntakeConfig) -> dict[str, object]:
+    latest = latest_cleanup_candidate_files(config.repo_root / "logs")
+    path = latest.get("markdown_path") or latest.get("json_path")
+    if not path:
+        return {"ok": False, "error": "no Voice Memos cleanup candidate file exists yet"}
+    subprocess.run(["open", str(path)], check=True)
+    return {"ok": True, "path": str(path)}
+
+
 def _tmp_status(config: IntakeConfig) -> dict[str, object]:
     tmp_dir = config.repo_root / "tmp"
     if not tmp_dir.exists():
@@ -415,6 +436,7 @@ def collect_status(config: IntakeConfig | None = None, now: datetime | None = No
             "repo_root": str(config.repo_root),
             "source_dir": str(config.source_dir),
             "data_dir": str(config.data_dir),
+            "archive_dir": str(config.archive_dir),
             "log_path": str(log_path),
         },
         "source": {
@@ -427,6 +449,7 @@ def collect_status(config: IntakeConfig | None = None, now: datetime | None = No
             "processes": processes,
         },
         "awake": _awake_status(config),
+        "archive": archive_status(config.archive_dir, config.repo_root / "logs", DEFAULT_HOT_DAYS, DEFAULT_CLOUD_DAYS),
         "totals": totals,
         "log": {
             "exists": log_path.exists(),
@@ -576,6 +599,7 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="metric"><div class="label">Automation</div><div class="value" id="cronValue">...</div><div class="detail" id="cronDetail"></div></div>
       <div class="metric"><div class="label">Last Run</div><div class="value" id="lastRunValue">...</div><div class="detail" id="lastRunDetail"></div></div>
       <div class="metric"><div class="label">Processed Audio</div><div class="value" id="audioValue">...</div><div class="detail" id="audioDetail"></div></div>
+      <div class="metric"><div class="label">Archive</div><div class="value" id="archiveValue">...</div><div class="detail" id="archiveDetail"></div></div>
       <div class="metric"><div class="label">Generated Text</div><div class="value" id="textValue">...</div><div class="detail" id="textDetail"></div></div>
       <div class="metric"><div class="label">Today Queue</div><div class="value" id="syncValue">...</div><div class="detail" id="syncDetail"></div></div>
     </div>
@@ -591,7 +615,7 @@ DASHBOARD_HTML = """<!doctype html>
         </section>
         <section>
           <h2>Today Queue</h2>
-          <div class="section-note">What the next run would do with today's synced Voice Memos.</div>
+          <div class="section-note">What Generate now would do with today's synced Voice Memos.</div>
           <table>
             <thead><tr><th>Action</th><th>Reason</th><th>Source</th></tr></thead>
             <tbody id="queueBody"></tbody>
@@ -612,7 +636,7 @@ DASHBOARD_HTML = """<!doctype html>
             </div>
             <div class="control-row">
               <span class="control-label">Schedule</span>
-              <input type="time" id="scheduleTime" value="00:00">
+              <input type="time" id="scheduleTime" value="03:00">
               <button class="button" id="setSchedule">Set schedule</button>
               <button class="button danger" id="disableCron">Disable cron</button>
             </div>
@@ -625,7 +649,14 @@ DASHBOARD_HTML = """<!doctype html>
             <div class="control-row">
               <span class="control-label">Cleanup</span>
               <button class="button" id="cleanupTmp">Clean tmp</button>
+              <button class="button" id="applyRetention">Apply retention</button>
               <span class="pill" id="tmpStatus">...</span>
+            </div>
+            <div class="control-row">
+              <span class="control-label">Archive</span>
+              <button class="button" id="openArchive">Open archive</button>
+              <button class="button" id="openCleanupList">Open cleanup list</button>
+              <span class="pill" id="cleanupStatus">...</span>
             </div>
             <div class="message" id="actionMessage"></div>
           </div>
@@ -661,6 +692,17 @@ DASHBOARD_HTML = """<!doctype html>
       return `${secs}s`;
     };
     const fmtChars = (chars) => chars >= 10000 ? `${Math.round(chars / 1000)}k chars` : `${chars} chars`;
+    const fmtBytes = (bytes) => {
+      if (!bytes) return "0 B";
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let value = bytes;
+      let index = 0;
+      while (value >= 1024 && index < units.length - 1) {
+        value = value / 1024;
+        index += 1;
+      }
+      return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+    };
     const clear = (node) => node.replaceChildren();
     const textNode = (tag, value, className = "") => {
       const node = document.createElement(tag);
@@ -702,12 +744,14 @@ DASHBOARD_HTML = """<!doctype html>
       const response = await fetch("/api/status", { cache: "no-store" });
       const data = await response.json();
       el("cronValue").replaceChildren(statusNode(data.cron.active, data.cron.active ? "Installed" : "Not installed"));
-      el("cronDetail").textContent = data.cron.active ? `At ${data.cron.schedule_time || "unknown"}, next ${data.cron.next_run}` : "No automation is installed.";
+      el("cronDetail").textContent = data.cron.active ? `At ${data.cron.schedule_time || "unknown"}, processes previous day, next ${data.cron.next_run}` : "No automation is installed.";
       if (data.cron.schedule_time) el("scheduleTime").value = data.cron.schedule_time;
       el("lastRunValue").textContent = data.runtime.running ? "Running" : data.log.summary.status;
       el("lastRunDetail").textContent = data.log.summary.last_marker || data.log.latest_update || "No run log yet";
       el("audioValue").textContent = `${data.totals.audio_count}`;
       el("audioDetail").textContent = `${fmtDuration(data.totals.audio_duration_seconds)} across ${plural(data.totals.days, "day")}`;
+      el("archiveValue").textContent = data.archive.exists ? `${data.archive.verified_days}` : "Missing";
+      el("archiveDetail").textContent = data.archive.exists ? `${fmtBytes(data.archive.total_bytes)} verified, hot ${data.archive.hot_days}d, cloud ${data.archive.cloud_days}d` : "Archive root unavailable.";
       el("textValue").textContent = fmtChars(data.totals.total_text_chars);
       el("textDetail").textContent = `${data.totals.transcript_rows} transcript row(s), ${fmtChars(data.totals.generated_text_chars)} reports`;
       const counts = data.source.sync_preview.counts;
@@ -773,6 +817,8 @@ DASHBOARD_HTML = """<!doctype html>
         ["runtime", data.runtime.running ? "running" : "idle"],
         ["last_error", data.log.summary.last_error || "none"],
         ["awake", data.awake.active ? `on, pid ${data.awake.pid}` : "off"],
+        ["archive", data.archive.exists ? `${data.archive.verified_days} verified days` : "missing"],
+        ["cleanup_candidates", data.archive.cleanup_candidates.exists ? `${data.archive.cleanup_candidates.count} source files listed` : "none"],
         ["tmp", `${data.tmp.entries} entries, ${data.tmp.bytes} bytes`],
       ]);
       const processBox = el("processes");
@@ -787,6 +833,7 @@ DASHBOARD_HTML = """<!doctype html>
       }
       el("awakeStatus").textContent = data.awake.active ? `Awake on, pid ${data.awake.pid}` : "Awake off";
       el("tmpStatus").textContent = `${data.tmp.entries} tmp entries`;
+      el("cleanupStatus").textContent = data.archive.cleanup_candidates.exists ? `${data.archive.cleanup_candidates.count} Voice Memos candidates` : "No cleanup list";
       el("logTail").textContent = data.log.tail.length ? data.log.tail.join("\\n") : "No cron log exists yet. It will appear after the first scheduled run.";
     }
     el("refresh").addEventListener("click", loadStatus);
@@ -796,6 +843,9 @@ DASHBOARD_HTML = """<!doctype html>
     el("awakeStart").addEventListener("click", () => postAction("/api/awake/start"));
     el("awakeStop").addEventListener("click", () => postAction("/api/awake/stop"));
     el("cleanupTmp").addEventListener("click", () => postAction("/api/tmp/cleanup"));
+    el("applyRetention").addEventListener("click", () => postAction("/api/retention/apply"));
+    el("openArchive").addEventListener("click", () => postAction("/api/archive/open"));
+    el("openCleanupList").addEventListener("click", () => postAction("/api/cleanup-list/open"));
     loadStatus();
     setInterval(loadStatus, 15000);
   </script>
@@ -908,12 +958,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload = stop_awake(config)
             elif path == "/api/cron/schedule":
                 form = self._json_payload()
-                schedule_time = str(form.get("time", "00:00"))
+                schedule_time = str(form.get("time", DEFAULT_SCHEDULE_TIME))
                 payload = {"ok": True, **replace_managed_cron(config.repo_root, schedule_time=schedule_time)}
             elif path == "/api/cron/disable":
                 payload = {"ok": True, **remove_managed_cron(config.repo_root)}
             elif path == "/api/tmp/cleanup":
                 payload = cleanup_tmp(config)
+            elif path == "/api/retention/apply":
+                payload = apply_retention(config)
+            elif path == "/api/archive/open":
+                payload = open_archive_dir(config)
+            elif path == "/api/cleanup-list/open":
+                payload = open_cleanup_candidates(config)
             else:
                 self._send(404, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "not found"}))
                 return

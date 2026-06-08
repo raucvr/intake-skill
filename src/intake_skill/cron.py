@@ -8,8 +8,12 @@ from pathlib import Path
 
 
 CRON_MARKER = "# intake_skill nightly run"
+EMAIL_CRON_MARKER = "# intake_skill daily email"
 LEGACY_CRON_MARKERS = ("# intake_skill midnight run",)
 CRON_PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+DEFAULT_SCHEDULE_TIME = "03:00"
+DEFAULT_EMAIL_SCHEDULE_TIME = "08:00"
+DEFAULT_CRON_DAY = "yesterday"
 
 
 def validate_schedule_time(value: str) -> tuple[int, int]:
@@ -26,7 +30,7 @@ def validate_schedule_time(value: str) -> tuple[int, int]:
     return hour, minute
 
 
-def cron_line(repo_root: Path, hour: int = 0, minute: int = 0) -> str:
+def cron_line(repo_root: Path, hour: int = 3, minute: int = 0, day: str = DEFAULT_CRON_DAY) -> str:
     python_path = repo_root / ".venv" / "bin" / "python"
     log_path = repo_root / "logs" / "intake_cron.log"
     return (
@@ -34,9 +38,46 @@ def cron_line(repo_root: Path, hour: int = 0, minute: int = 0) -> str:
         f"PATH={shlex.quote(CRON_PATH)}; "
         f"cd {shlex.quote(str(repo_root))} && "
         f"{shlex.quote(str(python_path))} -m intake_skill run-day "
+        f"--date {shlex.quote(day)} "
         "--asr-engine mlx --postprocess-engine codex "
         f">> {shlex.quote(str(log_path))} 2>&1 "
         f"{CRON_MARKER}"
+    )
+
+
+def email_cron_line(
+    repo_root: Path,
+    hour: int = 8,
+    minute: int = 0,
+    day: str = DEFAULT_CRON_DAY,
+    to_email: str | None = None,
+    from_email: str | None = None,
+    transport: str = "gmail-api",
+    smtp_user: str | None = None,
+) -> str:
+    if not to_email:
+        raise ValueError("email cron requires a recipient email address")
+    if transport not in {"gmail-api", "smtp"}:
+        raise ValueError("email cron transport must be gmail-api or smtp")
+    if transport == "smtp" and not smtp_user:
+        raise ValueError("smtp email cron requires smtp user")
+    python_path = repo_root / ".venv" / "bin" / "python"
+    log_path = repo_root / "logs" / "intake_email.log"
+    from_arg = f"--from-email {shlex.quote(from_email)} " if from_email else ""
+    transport_args = f"--transport {shlex.quote(transport)} "
+    smtp_args = f"--smtp-user {shlex.quote(smtp_user)} " if smtp_user else ""
+    return (
+        f"{minute} {hour} * * * "
+        f"PATH={shlex.quote(CRON_PATH)}; "
+        f"cd {shlex.quote(str(repo_root))} && "
+        f"{shlex.quote(str(python_path))} -m intake_skill email-daily "
+        f"--date {shlex.quote(day)} "
+        f"--to {shlex.quote(to_email)} "
+        f"{transport_args}"
+        f"{smtp_args}"
+        f"{from_arg}"
+        f">> {shlex.quote(str(log_path))} 2>&1 "
+        f"{EMAIL_CRON_MARKER}"
     )
 
 
@@ -77,6 +118,20 @@ def managed_cron_lines(current: str, repo_root: Path | None = None) -> list[str]
     return lines
 
 
+def managed_email_cron_lines(current: str, repo_root: Path | None = None) -> list[str]:
+    lines: list[str] = []
+    for line in current.splitlines():
+        if EMAIL_CRON_MARKER not in line:
+            continue
+        if repo_root is not None:
+            root = str(repo_root)
+            expected_python = str(repo_root / ".venv" / "bin" / "python")
+            if root not in line or expected_python not in line or "-m intake_skill email-daily" not in line:
+                continue
+        lines.append(line)
+    return lines
+
+
 def legacy_unmanaged_cron_lines(current: str, repo_root: Path) -> list[str]:
     managed = set(managed_cron_lines(current, repo_root))
     return [
@@ -86,7 +141,7 @@ def legacy_unmanaged_cron_lines(current: str, repo_root: Path) -> list[str]:
     ]
 
 
-def replace_managed_cron(repo_root: Path, schedule_time: str = "00:00", dry_run: bool = False, current: str | None = None) -> dict[str, object]:
+def replace_managed_cron(repo_root: Path, schedule_time: str = DEFAULT_SCHEDULE_TIME, dry_run: bool = False, current: str | None = None) -> dict[str, object]:
     hour, minute = validate_schedule_time(schedule_time)
     line = cron_line(repo_root, hour=hour, minute=minute)
     existing = read_current_crontab() if current is None and not dry_run else (current or "")
@@ -100,8 +155,55 @@ def replace_managed_cron(repo_root: Path, schedule_time: str = "00:00", dry_run:
         "schedule_time": f"{hour:02d}:{minute:02d}",
         "cron_line": line,
         "backup_path": str(path),
-        "schedule_label": "Every night at midnight",
-        "user_note": "This sets up Intake Skill to run automatically each night when the Mac is awake.",
+        "schedule_label": f"Every night at {hour:02d}:{minute:02d}",
+        "user_note": "This sets up Intake Skill to run automatically each night when the Mac is awake and to process the previous day.",
+    }
+    if dry_run:
+        summary["new_crontab"] = new_crontab
+        return summary
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(existing, encoding="utf-8")
+    subprocess.run(["crontab", "-"], input=new_crontab, text=True, check=True)
+    return summary
+
+
+def replace_managed_email_cron(
+    repo_root: Path,
+    schedule_time: str = DEFAULT_EMAIL_SCHEDULE_TIME,
+    dry_run: bool = False,
+    current: str | None = None,
+    to_email: str | None = None,
+    from_email: str | None = None,
+    transport: str = "gmail-api",
+    smtp_user: str | None = None,
+) -> dict[str, object]:
+    hour, minute = validate_schedule_time(schedule_time)
+    line = email_cron_line(
+        repo_root,
+        hour=hour,
+        minute=minute,
+        to_email=to_email,
+        from_email=from_email,
+        transport=transport,
+        smtp_user=smtp_user,
+    )
+    existing = read_current_crontab() if current is None and not dry_run else (current or "")
+    preserved = [existing_line for existing_line in existing.splitlines() if existing_line not in managed_email_cron_lines(existing, repo_root)]
+    new_crontab = "\n".join([*preserved, line]).strip("\n") + "\n"
+    path = backup_path(repo_root)
+    summary: dict[str, object] = {
+        "command": "install-email-cron",
+        "dry_run": dry_run,
+        "already_present": line in existing.splitlines(),
+        "schedule_time": f"{hour:02d}:{minute:02d}",
+        "cron_line": line,
+        "to": to_email,
+        "from_email": from_email,
+        "transport": transport,
+        "smtp_user": smtp_user,
+        "backup_path": str(path),
+        "schedule_label": f"Every morning at {hour:02d}:{minute:02d}",
+        "user_note": "This sends yesterday's Daily Intake HTML attachment by Gmail when the Mac is awake.",
     }
     if dry_run:
         summary["new_crontab"] = new_crontab
@@ -113,7 +215,7 @@ def replace_managed_cron(repo_root: Path, schedule_time: str = "00:00", dry_run:
 
 
 def append_cron(repo_root: Path, dry_run: bool = False, current: str | None = None) -> dict[str, object]:
-    return replace_managed_cron(repo_root, schedule_time="00:00", dry_run=dry_run, current=current)
+    return replace_managed_cron(repo_root, schedule_time=DEFAULT_SCHEDULE_TIME, dry_run=dry_run, current=current)
 
 
 def remove_managed_cron(repo_root: Path, dry_run: bool = False, current: str | None = None) -> dict[str, object]:

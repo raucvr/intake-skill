@@ -18,10 +18,16 @@ def test_collect_status_reports_days_and_cron(monkeypatch, tmp_path) -> None:
     source = tmp_path / "source"
     data = tmp_path / "data"
     repo = tmp_path / "repo"
+    archive_dir = tmp_path / "archive"
     day_dir = data / "20260512"
     source.mkdir()
     day_dir.mkdir(parents=True)
     repo.mkdir()
+    (archive_dir / "20260512").mkdir(parents=True)
+    (archive_dir / "20260512" / "archive_manifest.json").write_text(
+        json.dumps({"status": "verified", "day": "20260512", "total_bytes": 5, "files": []}),
+        encoding="utf-8",
+    )
     (day_dir / "20260512_0915_watch.m4a").write_bytes(b"audio")
     (day_dir / "transcript_20260512.csv").write_text("speaker,content\n,hello\n", encoding="utf-8")
     (day_dir / "daily_20260512.md").write_text("# Daily\n", encoding="utf-8")
@@ -30,7 +36,7 @@ def test_collect_status_reports_days_and_cron(monkeypatch, tmp_path) -> None:
     (repo / "logs").mkdir()
     (repo / "logs" / "intake_cron.log").write_text("ran once\n", encoding="utf-8")
 
-    config = IntakeConfig(source_dir=source, data_dir=data, repo_root=repo)
+    config = IntakeConfig(source_dir=source, data_dir=data, repo_root=repo, archive_dir=archive_dir)
     monkeypatch.setattr(dashboard, "read_current_crontab", lambda: f"{dashboard.cron_line(repo)}\n")
     monkeypatch.setattr(dashboard, "_current_processes", lambda: [{"pid": "123", "command": "python -m intake_skill run-day"}])
     monkeypatch.setattr(dashboard, "build_sync_plan", lambda source_dir, data_dir, day=None: [])
@@ -48,6 +54,11 @@ def test_collect_status_reports_days_and_cron(monkeypatch, tmp_path) -> None:
     assert status["days"][0]["generated_text"]["total_chars"] > 0
     assert status["totals"]["audio_duration_seconds"] == 12.5
     assert status["totals"]["transcript_rows"] == 1
+    assert status["archive"]["root"] == str(archive_dir)
+    assert status["archive"]["verified_days"] == 1
+    assert status["archive"]["hot_days"] == 30
+    assert status["archive"]["cloud_days"] == 365
+    assert status["archive"]["cleanup_candidates"]["count"] == 0
     assert status["days"][0]["daily_md_exists"] is True
     assert status["days"][0]["meeting_count"] == 1
     assert status["log"]["tail"] == ["ran once"]

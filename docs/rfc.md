@@ -6,22 +6,32 @@ The first version supports only Apple Voice Memos files from the standard macOS 
 
 ## Decision 2: File-Based Contracts
 
-Every stage writes plain files under `data/YYYYMMDD/`. Sync produces normalized audio names, ASR produces one CSV, and postprocessing produces markdown, HTML, and meeting-note markdown. This file contract is easier for agents to inspect than hidden state in a database. Sync can now filter by one `YYYYMMDD` day before planning or copying, which lets agents validate a single day without scanning every synced Voice Memo into the plan.
+Every stage writes plain files under `data/YYYYMMDD/`. Sync produces normalized audio names, ASR produces one CSV plus one metadata sidecar, and postprocessing produces markdown, HTML, and meeting-note markdown. This file contract is easier for agents to inspect than hidden state in a database. Sync can now filter by one `YYYYMMDD` day before planning or copying, which lets agents validate a single day without scanning every synced Voice Memo into the plan.
+
+Archive uses the same file-contract approach. It copies the processed Intake day folder into an iCloud Drive archive root and writes an `archive_manifest.json` with byte sizes and sha256 hashes. The manifest is the retention gate: local audio can be pruned only when the archive is verified.
 
 ## Decision 3: Mock Engines Are Wiring Checks, Not Setup Completion
 
-Mock ASR and mock postprocessing are explicit test/debug engines. They are useful for unit tests and deterministic offline checks, while the default installer and functional paths validate real MLX Qwen3 ASR and Codex postprocessing on synthetic sample audio. `--mock-text` gives tests deterministic transcript content while preserving the exact `speaker,content` CSV contract.
+Mock ASR and mock postprocessing are explicit test/debug engines. They are useful for unit tests and deterministic offline checks, while the default installer and functional paths validate real MLX Qwen3 ASR and Codex postprocessing on synthetic sample audio. `--mock-text` gives tests deterministic transcript content while preserving the exact `speaker,content` CSV contract and writing deterministic language metadata.
 
-Initial setup requires real ASR validation. The AI-facing install playbook instructs the installer to install `mlx-qwen3-asr`, force the `Qwen/Qwen3-ASR-1.7B` model download by transcribing synthetic sample audio, run Codex postprocessing, and block setup with an exact reason if the target Mac cannot complete that path.
+Initial setup requires real ASR validation. The AI-facing install playbook instructs the installer to install `mlx-qwen3-asr`, force the `Qwen/Qwen3-ASR-1.7B` model download by transcribing synthetic sample audio in one automatic multilingual pass, run Codex postprocessing, and block setup with an exact reason if the target Mac cannot complete that path.
 
 ## Decision 4: Optional Live Engines
 
-MLX Qwen3 ASR and Codex postprocessing are runtime integrations. They are loaded dynamically or invoked through subprocesses, which keeps base package installation lightweight. Codex mode uses file-response prompting: the CLI reads `prompts/codex_postprocess.md`, combines it with concrete input and output paths, and adds prompt-injection guardrails that treat transcript content as untrusted source data. The Codex subprocess does not pass a model flag, so the local Codex CLI uses the user's configured default model.
+MLX Qwen3 ASR and Codex postprocessing are runtime integrations. They are loaded dynamically or invoked through subprocesses, which keeps base package installation lightweight. MLX mode leaves language detection on `auto` by default, records detected languages in `transcript_YYYYMMDD.meta.json`, and supports forced language only when explicitly requested. Codex mode uses file-response prompting: the CLI reads `prompts/codex_postprocess.md`, combines it with concrete input and output paths, and adds prompt-injection guardrails that treat transcript content as untrusted source data. The Codex subprocess does not pass a model flag, so the local Codex CLI uses the user's configured default model.
 
 ## Decision 5: Cron Appends, Never Replaces
 
-`install-cron` reads the current crontab, writes a timestamped backup under `logs/`, and appends one marked midnight line if absent. The cron line runs `run-day --asr-engine mlx --postprocess-engine codex`. It does not rewrite unrelated user cron entries except through the normal append operation.
+`install-cron` reads the current crontab, writes a timestamped backup under `logs/`, and appends one marked 03:00 line if absent. The cron line runs `run-day --date yesterday --asr-engine mlx --postprocess-engine codex`. It does not rewrite unrelated user cron entries except through the normal append operation.
+
+`install-email-cron` follows the same append-and-back-up policy with a separate marker and log file. It runs `email-daily --date yesterday --to EMAIL` at 08:00, after the 03:00 processing job has had time to generate the previous day's report. In SMTP mode the cron line includes `--transport smtp --smtp-user EMAIL`, but never includes the app password. The email job never reruns sync, ASR, or Codex.
+
+## Decision 6: iCloud Drive Archive, Not Voice Memos Source Deletion
+
+Apple Voice Memos iCloud sync is treated as capture/sync infrastructure, not cold storage. Intake archives its own copied `.m4a` files and generated artifacts under iCloud Drive, defaulting to `~/Library/Mobile Documents/com~apple~CloudDocs/IntakeSkillArchive/`. Retention defaults to 30 local hot days and 365 cloud archive days. The CLI may delete only verified old local Intake `.m4a` copies and expired archive day folders with matching manifests.
+
+The CLI does not delete Voice Memos source files. It can generate manual cleanup candidate lists under `logs/` for recordings whose Intake day has been archived and aged out of hot storage.
 
 ## Runtime Defaults
 
-Mock mode is retained for tests and explicit debugging. MLX mode stays local if the installed ASR library does. Codex mode uses the operator's configured Codex CLI and is the default postprocessing path for this workflow.
+Mock mode is retained for tests and explicit debugging. MLX mode stays local if the installed ASR library does. Codex mode uses the operator's configured Codex CLI and is the default postprocessing path for this workflow. Archive and retention run after successful `run-day` postprocessing; archive warnings do not invalidate the generated reports but do prevent local audio pruning. Gmail delivery is optional, supports Gmail API send-only OAuth or Gmail SMTP app passwords stored in Keychain, rejects service account keys for personal Gmail sending, sends the daily HTML report as an attachment, and skips missing reports without sending mail.

@@ -33,7 +33,7 @@ git clone https://github.com/grapeot/intake-skill.git skills/intake-skill
 cd skills/intake-skill
 uv venv .venv
 source .venv/bin/activate
-uv pip install -e '.[dev,qwen-asr]'
+uv pip install -e '.[dev,qwen-asr,gmail]'
 python -m pytest -q
 python -m intake_skill --help
 ```
@@ -52,7 +52,9 @@ Interpret the JSON directly:
 
 - `status: ok` means the data parent exists. Continue checking individual fields.
 - `checks.source_exists: true` means the configured source path exists.
+- `checks.source_readable: true` means the running app or terminal has permission to read the Voice Memos source. If false, grant Full Disk Access or Files and Folders access to the app running the CLI, such as Codex.app, then rerun `doctor`.
 - `checks.source_is_voice_memos_default: true` means the source is the standard macOS Voice Memos container.
+- `checks.archive_parent_exists: true` means the configured iCloud Drive archive parent is available.
 - `checks.ffmpeg_available: true` is required for `.qta` conversion and reliable `.m4a` sample generation.
 - `checks.codex_available: true` is required only for Codex postprocessing.
 
@@ -73,7 +75,7 @@ source .venv/bin/activate
 python -c "import mlx_qwen3_asr; print('mlx-qwen3-asr import ok')"
 ```
 
-Then force the model download and execution path by running ASR on a non-private sample through `--engine mlx`. The current CLI calls `mlx_qwen3_asr.transcribe()` with the explicit `Qwen/Qwen3-ASR-1.7B` model. A successful run should download or initialize that local Qwen ASR model and produce a non-empty `transcript_YYYYMMDD.csv` with exactly `speaker,content` columns.
+Then force the model download and execution path by running ASR on a non-private sample through `--engine mlx`. The current CLI calls `mlx_qwen3_asr.transcribe()` with the explicit `Qwen/Qwen3-ASR-1.7B` model and automatic language detection by default. A successful run should download or initialize that local Qwen ASR model and produce a non-empty `transcript_YYYYMMDD.csv` with exactly `speaker,content` columns plus a `transcript_YYYYMMDD.meta.json` language metadata sidecar.
 
 Before running this step, tell the user in plain language that the first transcription may take a while because the speech model may need to download or warm up locally. Do not make that pause sound like a failure.
 
@@ -89,11 +91,12 @@ export VALIDATION_DAY=$(date +%Y%m%d)
 export VALIDATION_ROOT="tmp/intake_validation_$(date +%Y%m%d_%H%M%S)"
 export VALIDATION_SOURCE="$VALIDATION_ROOT/source"
 export VALIDATION_DATA="$VALIDATION_ROOT/data"
-mkdir -p "$VALIDATION_SOURCE" "$VALIDATION_DATA"
+export VALIDATION_ARCHIVE="$VALIDATION_ROOT/archive"
+mkdir -p "$VALIDATION_SOURCE" "$VALIDATION_DATA" "$VALIDATION_ARCHIVE"
 python -m intake_skill make-sample-audio --output "$VALIDATION_SOURCE/sample.m4a" --seconds 3
 python -m intake_skill sync --source "$VALIDATION_SOURCE" --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --dry-run
 python -m intake_skill sync --source "$VALIDATION_SOURCE" --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY"
-python -m intake_skill asr --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --engine mlx
+python -m intake_skill asr --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --engine mlx --language auto
 python - <<'PY'
 import csv
 import os
@@ -102,15 +105,20 @@ from pathlib import Path
 data_dir = Path(os.environ["VALIDATION_DATA"])
 day = os.environ["VALIDATION_DAY"]
 transcript = data_dir / day / f"transcript_{day}.csv"
+metadata = data_dir / day / f"transcript_{day}.meta.json"
 with transcript.open(newline="", encoding="utf-8") as handle:
     reader = csv.DictReader(handle)
     rows = list(reader)
 assert reader.fieldnames == ["speaker", "content"]
 assert rows and any((row.get("content") or "").strip() for row in rows)
+assert metadata.exists()
 print(f"ASR transcript ok: {transcript}")
+print(f"ASR metadata ok: {metadata}")
 PY
 codex exec --full-auto -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
 python -m intake_skill postprocess --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --engine codex
+python -m intake_skill archive-day --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --date "$VALIDATION_DAY"
+python -m intake_skill retention --source "$VALIDATION_SOURCE" --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --repo-root . --dry-run
 ```
 
 If `make-sample-audio` reports a `.wav` output instead of `.m4a`, install or fix `ffmpeg` and rerun the sample generation. Sync only processes `.m4a` and `.qta` files.
@@ -119,11 +127,13 @@ Verify these artifacts exist and contain expected content:
 
 - `$VALIDATION_DATA/YYYYMMDD/YYYYMMDD_HHMM_watch.m4a`
 - `$VALIDATION_DATA/YYYYMMDD/transcript_YYYYMMDD.csv`
+- `$VALIDATION_DATA/YYYYMMDD/transcript_YYYYMMDD.meta.json`
 - `$VALIDATION_DATA/YYYYMMDD/daily_YYYYMMDD.md`
 - `$VALIDATION_DATA/YYYYMMDD/daily_YYYYMMDD.html`
 - `$VALIDATION_DATA/YYYYMMDD/meetings/*.md`
+- `$VALIDATION_ARCHIVE/YYYYMMDD/archive_manifest.json`
 
-The inline Python check is part of the setup gate. Do not rely only on the ASR command exit code; confirm that the generated CSV path exists, the header is exactly `speaker,content`, and at least one `content` cell is non-empty. If you inspect the CSV in a separate shell later, use the exact `output_path` printed by the ASR JSON or re-export `VALIDATION_DATA` and `VALIDATION_DAY` first. Open the Markdown and HTML reports and confirm they reflect the sample transcript. After validation succeeds, tell the user the exact output directory and, on macOS, open it in Finder when possible:
+The inline Python check is part of the setup gate. Do not rely only on the ASR command exit code; confirm that the generated CSV path exists, the header is exactly `speaker,content`, at least one `content` cell is non-empty, and the metadata sidecar exists. If you inspect the CSV in a separate shell later, use the exact `output_path` and `metadata_path` printed by the ASR JSON or re-export `VALIDATION_DATA` and `VALIDATION_DAY` first. Open the Markdown and HTML reports and confirm they reflect the sample transcript. After validation succeeds, tell the user the exact output directory and, on macOS, open it in Finder when possible:
 
 ```bash
 open "$VALIDATION_DATA/$VALIDATION_DAY"
@@ -165,7 +175,35 @@ Inspect the JSON `items` array. Confirm sources are under the Voice Memos direct
 python -m intake_skill run-day --date YYYYMMDD --asr-engine mlx --postprocess-engine codex
 ```
 
-Use the real Voice Memos path only after the synthetic-sample MLX and Codex validation succeeds.
+Use the real Voice Memos path only after the synthetic-sample MLX, Codex, and archive validation succeeds. `run-day` archives the processed Intake day folder after ASR and Codex succeed, then applies retention. Archive warnings do not invalidate generated transcripts or reports, but they mean local audio will not be pruned.
+
+## Audio Archive and Retention
+
+The default archive root is:
+
+```text
+~/Library/Mobile Documents/com~apple~CloudDocs/IntakeSkillArchive/
+```
+
+This is an iCloud Drive file archive for Intake's copied `.m4a` files and generated day artifacts. It is not the same as Apple Voice Memos iCloud sync. Keep Voice Memos as the capture/sync source and Intake's iCloud Drive archive as the cold-storage copy.
+
+Preview or run one day archive:
+
+```bash
+python -m intake_skill archive-day --date YYYYMMDD --dry-run
+python -m intake_skill archive-day --date YYYYMMDD
+```
+
+Preview or apply retention:
+
+```bash
+python -m intake_skill retention --dry-run
+python -m intake_skill retention --apply
+```
+
+Retention defaults are 30 local hot days for Intake `.m4a` copies and 365 cloud archive days. Local retention deletes only `data/YYYYMMDD/*.m4a` for days with a verified `archive_manifest.json`; it keeps transcripts, metadata, daily reports, HTML, and meeting notes. Cloud retention deletes only expired archive day folders that contain an archive manifest for the matching day.
+
+Do not delete source files under the Voice Memos container. The retention command writes `logs/voice_memos_cleanup_candidates_YYYYMMDD.json` and `.md` during apply runs. These are review lists for manual cleanup in Apple Voice Memos, not deletion instructions for the filesystem.
 
 ## Nightly Automatic Run
 
@@ -190,19 +228,68 @@ Then install only after confirmation:
 python -m intake_skill install-cron
 ```
 
-The CLI also writes a timestamped backup under `logs/crontab_backup_*.txt` and appends one marked line if absent. Append only; never replace the user's existing schedule. Do not install the nightly run during tests or documentation-only changes.
+The CLI also writes a timestamped backup under `logs/crontab_backup_*.txt` and appends one marked line if absent. The default managed line runs at 03:00 and processes `--date yesterday`. Append only; never replace the user's existing schedule. Do not install the nightly run during tests or documentation-only changes.
 
-Remind the operator that the nightly run works only when the Mac is awake at the scheduled time and Voice Memos is running or syncing often enough for new recordings to appear in the source directory. Also tell the operator that Voice Memos iCloud sync should be enabled if they rely on it, the Mac should be plugged in, and macOS may show a permission dialog when the schedule is installed.
+Remind the operator that the nightly run works only when the Mac is awake at the scheduled time and Voice Memos is running or syncing often enough for the previous day's recordings to appear in the source directory. Also tell the operator that Voice Memos iCloud sync should be enabled if they rely on it, iCloud Drive should be enabled for archive storage, the Mac should be plugged in, and macOS may show a permission dialog when the schedule is installed.
+
+## Gmail Daily Delivery
+
+Gmail delivery is optional and is the primary reading surface only when the operator asks for email. It sends the already-generated `daily_YYYYMMDD.html` as an HTML attachment; it does not rerun ASR or Codex.
+
+Default Gmail paths are outside the repo:
+
+```text
+~/.intake_skill/gmail_credentials.json
+~/.intake_skill/gmail_token.json
+```
+
+The Gmail API path must use a Gmail OAuth desktop credential and the send-only Gmail scope. Do not use service accounts or broad mail scopes. If the provided JSON is a Google `service_account` key, stop and ask for an OAuth Desktop app credentials JSON; the CLI rejects service account keys for personal Gmail sending.
+
+One-time Gmail API authorization:
+
+```bash
+python -m intake_skill gmail-auth --credentials ~/.intake_skill/gmail_credentials.json
+```
+
+If Google Cloud Console or OAuth setup is blocked, Gmail SMTP with an app password is an acceptable fallback. Store the app password in macOS Keychain only; never write it into the repo, logs, cron, or `.env`:
+
+```bash
+python -m intake_skill smtp-auth --user GMAIL_ADDRESS --password-stdin
+```
+
+Dry-run and then send a test email for an existing report. Use `--transport smtp --smtp-user GMAIL_ADDRESS` when using the app-password path:
+
+```bash
+python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --dry-run
+python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL
+python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
+python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS
+```
+
+Only after the operator confirms receiving the test email, install the morning delivery job:
+
+```bash
+python -m intake_skill install-email-cron --to USER_EMAIL --dry-run
+python -m intake_skill install-email-cron --to USER_EMAIL --apply
+python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
+python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
+```
+
+The managed email line runs at 08:00 and sends `--date yesterday --to USER_EMAIL` to `logs/intake_email.log`. In SMTP mode the cron line includes the sender account but not the app password; the password is read from Keychain at send time. It is separate from the 03:00 processing line. If the report is missing because the 03:00 run skipped or failed, `email-daily` returns `status: skipped` and sends nothing.
 
 ## Debug Playbook
 
 ### `doctor` JSON shows warnings
 
-Read the specific `checks` keys. `data_parent_exists: false` means create or choose a valid parent directory. `source_exists: false` means Voice Memos has not synced locally or the source path override is wrong. `ffmpeg_available: false` affects `.qta` conversion and `.m4a` sample generation. `codex_available: false` affects only Codex postprocessing.
+Read the specific `checks` keys. `data_parent_exists: false` means create or choose a valid parent directory. `archive_parent_exists: false` means the default iCloud Drive archive parent is unavailable or a custom `--archive-dir` is needed. `source_exists: false` means Voice Memos has not synced locally or the source path override is wrong. `source_readable: false` means macOS privacy permissions are blocking the CLI even if Voice Memos itself shows recordings; grant Full Disk Access or Files and Folders access to the app running the CLI. `ffmpeg_available: false` affects `.qta` conversion and `.m4a` sample generation. `codex_available: false` affects only Codex postprocessing.
 
 ### Voice Memos source is empty
 
 Confirm the default path exists, Voice Memos is open, iCloud sync is enabled if the user relies on it, and recordings are visible in the app. Rerun `sync --dry-run`. Do not switch to microphone recording or another audio directory as a workaround.
+
+### Voice Memos visible in the app but sync says blocked
+
+Run `python -m intake_skill doctor` and inspect `checks.source_readable`. If it is false, the CLI cannot read `~/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings/` because of macOS privacy controls. Grant Full Disk Access to the host app, usually Codex.app for this workflow, restart the host app if macOS asks, then rerun `doctor` and `sync --dry-run`.
 
 ### `ffmpeg` is missing
 
@@ -214,7 +301,7 @@ Rerun `source .venv/bin/activate`, `uv pip install mlx-qwen3-asr`, and the `pyth
 
 ### ASR CSV missing or wrong schema
 
-Confirm `data/YYYYMMDD/` contains at least one `.m4a`. Run `python -m intake_skill asr --data-dir DATA --date YYYYMMDD --engine mlx`. Open `transcript_YYYYMMDD.csv`; the header must be exactly `speaker,content`. If the header differs, treat it as a contract failure. If rows are empty, check that audio files exist and the MLX transcribe call returned text.
+Confirm `data/YYYYMMDD/` contains at least one `.m4a`. Run `python -m intake_skill asr --data-dir DATA --date YYYYMMDD --engine mlx --language auto`. Open `transcript_YYYYMMDD.csv`; the header must be exactly `speaker,content`. If the header differs, treat it as a contract failure. If rows are empty, check that audio files exist and the MLX transcribe call returned text.
 
 ### Codex unavailable
 
@@ -222,21 +309,31 @@ Run `which codex` and the trivial `codex exec --full-auto -c model_reasoning_eff
 
 ### Nightly Run Did Not Run
 
-Check `crontab -l` for the `# intake_skill nightly run` marker. Inspect `logs/intake_cron.log`. Confirm the repo `.venv/bin/python` path still exists, the Mac was awake, and Voice Memos had synced files before midnight. Do not reinstall the nightly run by replacing the whole schedule; rerun `install-cron --dry-run` and compare the marker.
+Check `crontab -l` for the `# intake_skill nightly run` marker and confirm it includes `--date yesterday`. Inspect `logs/intake_cron.log`. Confirm the repo `.venv/bin/python` path still exists, the Mac was awake, and the previous day's Voice Memos had synced files before the 03:00 run. Do not reinstall the nightly run by replacing the whole schedule; rerun `install-cron --dry-run` and compare the marker.
 
 ### Output files are missing
 
 Trace the pipeline in order: sync should produce `.m4a` files under `data/YYYYMMDD/`; ASR should produce `transcript_YYYYMMDD.csv`; postprocess should produce `daily_YYYYMMDD.md`, `daily_YYYYMMDD.html`, and files under `meetings/`. Rerun the first missing stage with explicit `--data-dir`, `--source`, and `--date` arguments.
 
+### Archive or retention warning
+
+Inspect the relevant `archive-day` or `retention` JSON step. If the archive parent is unavailable, enable iCloud Drive or pass an explicit `--archive-dir`. If a destination hash differs, do not delete local audio; inspect the conflicting file and rerun only after the mismatch is understood. Retention must not prune local `.m4a` files unless the day has a verified archive manifest. Voice Memos source cleanup remains manual through the generated cleanup candidate list.
+
 ## Command Reference
 
 ```bash
-python -m intake_skill doctor [--source PATH] [--data-dir PATH] [--repo-root PATH]
-python -m intake_skill sync [--source PATH] [--data-dir PATH] [--date YYYYMMDD] [--dry-run]
-python -m intake_skill asr [--data-dir PATH] [--date YYYYMMDD] [--engine mock|mlx] [--mock-text TEXT]
-python -m intake_skill postprocess [--data-dir PATH] [--date YYYYMMDD] [--engine mock|codex]
-python -m intake_skill run-day [--source PATH] [--data-dir PATH] [--date YYYYMMDD] [--asr-engine mock|mlx] [--postprocess-engine mock|codex] [--mock-text TEXT] [--dry-run-sync]
+python -m intake_skill doctor [--source PATH] [--data-dir PATH] [--repo-root PATH] [--archive-dir PATH]
+python -m intake_skill sync [--source PATH] [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--dry-run]
+python -m intake_skill asr [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--engine mock|mlx] [--language auto|LANG] [--mock-text TEXT]
+python -m intake_skill postprocess [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--engine mock|codex]
+python -m intake_skill run-day [--source PATH] [--data-dir PATH] [--archive-dir PATH] [--date YYYYMMDD|today|yesterday] [--asr-engine mock|mlx] [--asr-language auto|LANG] [--postprocess-engine mock|codex] [--mock-text TEXT] [--dry-run-sync]
+python -m intake_skill archive-day [--data-dir PATH] [--archive-dir PATH] [--date YYYYMMDD|today|yesterday] [--dry-run]
+python -m intake_skill retention [--source PATH] [--data-dir PATH] [--archive-dir PATH] [--hot-days N] [--cloud-days N] (--dry-run|--apply)
 python -m intake_skill install-cron [--repo-root PATH] [--dry-run]
+python -m intake_skill gmail-auth [--credentials PATH] [--token PATH]
+python -m intake_skill smtp-auth --user EMAIL [--keychain-service NAME] --password-stdin
+python -m intake_skill email-daily [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--to EMAIL] [--from-email EMAIL] [--token PATH] [--transport gmail-api|smtp] [--smtp-user EMAIL] [--dry-run]
+python -m intake_skill install-email-cron [--repo-root PATH] [--to EMAIL] [--from-email EMAIL] [--transport gmail-api|smtp] [--smtp-user EMAIL] (--dry-run|--apply)
 python -m intake_skill make-sample-audio --output PATH [--seconds N]
 ```
 
@@ -254,6 +351,7 @@ ASR writes one CSV per day:
 
 ```text
 data/YYYYMMDD/transcript_YYYYMMDD.csv
+data/YYYYMMDD/transcript_YYYYMMDD.meta.json
 ```
 
 The CSV header is exactly:
@@ -264,6 +362,8 @@ speaker,content
 
 The `speaker` column is blank in current engines. This skill does not infer identity.
 
+The metadata sidecar records the ASR engine, model, language mode, detected languages, audio file paths, and chunk-level `audio_file`, `chunk_index`, `language`, `start`, `end`, and `content`. MLX Qwen3 ASR defaults to `--language auto`, which is a single multilingual pass suitable for Chinese, English, Japanese, and mixed-language notes. Do not run separate per-language passes unless the operator explicitly asks for a debugging comparison.
+
 Postprocess writes:
 
 ```text
@@ -273,3 +373,13 @@ data/YYYYMMDD/meetings/*.md
 ```
 
 Existing synced audio destinations are skipped rather than overwritten. Nightly-run schedule backups live under `logs/crontab_backup_*.txt`; nightly-run output goes to `logs/intake_cron.log`.
+
+Archive writes:
+
+```text
+~/Library/Mobile Documents/com~apple~CloudDocs/IntakeSkillArchive/YYYYMMDD/archive_manifest.json
+```
+
+The manifest records each copied file's relative path, source path, destination path, byte size, and sha256. Repeating an archive with identical destination files skips them; a destination hash mismatch is a hard error. Retention writes Voice Memos cleanup candidate lists under `logs/` but never deletes source Voice Memos files.
+
+Gmail delivery reads `data/YYYYMMDD/daily_YYYYMMDD.html` and sends it as an attachment named `daily_YYYYMMDD.html`. OAuth credentials and tokens default to `~/.intake_skill/`, not the repo. Morning email output goes to `logs/intake_email.log`.

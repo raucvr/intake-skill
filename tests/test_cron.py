@@ -7,12 +7,13 @@ from datetime import datetime
 cron = importlib.import_module("intake_skill.cron")
 
 
-def test_cron_dry_run_appends_midnight_line(tmp_path) -> None:
+def test_cron_dry_run_appends_early_morning_line(tmp_path) -> None:
     summary = cron.append_cron(tmp_path, dry_run=True, current="MAILTO=me@example.com\n")
     assert summary["dry_run"] is True
-    assert "0 0 * * *" in summary["cron_line"]
+    assert "0 3 * * *" in summary["cron_line"]
+    assert "--date yesterday" in summary["cron_line"]
     assert "--asr-engine mlx --postprocess-engine codex" in summary["cron_line"]
-    assert summary["schedule_label"] == "Every night at midnight"
+    assert summary["schedule_label"] == "Every night at 03:00"
     assert cron.CRON_MARKER in summary["new_crontab"]
     assert "MAILTO=me@example.com" in summary["new_crontab"]
 
@@ -96,3 +97,63 @@ def test_backup_path_never_overwrites(tmp_path) -> None:
     second = cron.backup_path(tmp_path, now=now)
     assert first != second
     assert not second.exists()
+
+
+def test_email_cron_dry_run_appends_morning_line_and_preserves_nightly(tmp_path) -> None:
+    nightly = cron.cron_line(tmp_path)
+    current = f"MAILTO=me@example.com\n{nightly}\n"
+
+    summary = cron.replace_managed_email_cron(tmp_path, dry_run=True, current=current, to_email="reader@example.com")
+
+    assert summary["dry_run"] is True
+    assert "0 8 * * *" in summary["cron_line"]
+    assert "--date yesterday" in summary["cron_line"]
+    assert "--to reader@example.com" in summary["cron_line"]
+    assert "email-daily" in summary["cron_line"]
+    assert summary["schedule_label"] == "Every morning at 08:00"
+    assert cron.EMAIL_CRON_MARKER in summary["new_crontab"]
+    assert "MAILTO=me@example.com" in summary["new_crontab"]
+    assert nightly in summary["new_crontab"]
+
+
+def test_email_cron_dry_run_does_not_duplicate_marker(tmp_path) -> None:
+    line = cron.email_cron_line(tmp_path, to_email="reader@example.com")
+
+    summary = cron.replace_managed_email_cron(tmp_path, dry_run=True, current=f"{line}\n", to_email="reader@example.com")
+
+    assert summary["already_present"] is True
+    assert summary["new_crontab"].count(cron.EMAIL_CRON_MARKER) == 1
+
+
+def test_email_cron_requires_recipient(tmp_path) -> None:
+    try:
+        cron.replace_managed_email_cron(tmp_path, dry_run=True)
+    except ValueError as exc:
+        assert "recipient email address" in str(exc)
+    else:
+        raise AssertionError("email cron without recipient should fail")
+
+
+def test_smtp_email_cron_includes_user_but_not_password(tmp_path) -> None:
+    summary = cron.replace_managed_email_cron(
+        tmp_path,
+        dry_run=True,
+        to_email="reader@example.com",
+        transport="smtp",
+        smtp_user="sender@example.com",
+    )
+
+    line = summary["cron_line"]
+    assert "--transport smtp" in line
+    assert "--smtp-user sender@example.com" in line
+    assert "--to reader@example.com" in line
+    assert "password" not in line.lower()
+
+
+def test_smtp_email_cron_requires_smtp_user(tmp_path) -> None:
+    try:
+        cron.replace_managed_email_cron(tmp_path, dry_run=True, to_email="reader@example.com", transport="smtp")
+    except ValueError as exc:
+        assert "smtp user" in str(exc)
+    else:
+        raise AssertionError("smtp email cron without smtp user should fail")
