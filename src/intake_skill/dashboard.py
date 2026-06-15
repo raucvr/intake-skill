@@ -18,6 +18,8 @@ from .archive import DEFAULT_CLOUD_DAYS, DEFAULT_HOT_DAYS, archive_status, lates
 from .asr import transcript_path
 from .config import IntakeConfig, load_config
 from .cron import CRON_MARKER, DEFAULT_SCHEDULE_TIME, cron_line, legacy_unmanaged_cron_lines, managed_cron_lines, read_current_crontab, remove_managed_cron, replace_managed_cron
+from .launchd import launchd_status
+from .scheduler import scheduler_status
 from .sync import build_sync_plan
 
 
@@ -98,7 +100,7 @@ def _next_daily_run(hour: int, minute: int, now: datetime | None = None) -> str:
 
 def _current_processes() -> list[dict[str, str]]:
     try:
-        result = subprocess.run(["pgrep", "-fl", "intake_skill (run-day|asr|postprocess)|codex exec|mlx_qwen3_asr"], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(["pgrep", "-fl", "intake_skill (scheduled-run|run-day|asr|postprocess)|codex exec|mlx_qwen3_asr"], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError:
         return []
     processes: list[dict[str, str]] = []
@@ -415,10 +417,14 @@ def collect_status(config: IntakeConfig | None = None, now: datetime | None = No
     config = config or load_config()
     current = now or datetime.now()
     today = current.strftime("%Y%m%d")
-    log_path = config.repo_root / "logs" / "intake_cron.log"
+    cron_log_path = config.repo_root / "logs" / "intake_cron.log"
+    launchd_log_path = config.repo_root / "logs" / "intake_launchd.out.log"
+    log_path = launchd_log_path if launchd_log_path.exists() else cron_log_path
     log_tail = _read_tail(log_path)
     processes = _current_processes()
     cron = _cron_status(config)
+    launchd = launchd_status(config.repo_root)
+    scheduler = scheduler_status(config.repo_root)
     days = _day_summaries(config.data_dir)
     totals = {
         "days": len(days),
@@ -438,12 +444,17 @@ def collect_status(config: IntakeConfig | None = None, now: datetime | None = No
             "data_dir": str(config.data_dir),
             "archive_dir": str(config.archive_dir),
             "log_path": str(log_path),
+            "cron_log_path": str(cron_log_path),
+            "launchd_stdout_path": str(launchd_log_path),
+            "launchd_stderr_path": str(config.repo_root / "logs" / "intake_launchd.err.log"),
         },
         "source": {
             "exists": config.source_dir.exists(),
             "sync_preview": _sync_preview(config, today),
         },
         "cron": cron,
+        "launchd": launchd,
+        "scheduler": scheduler,
         "runtime": {
             "running": bool(processes),
             "processes": processes,
@@ -592,7 +603,7 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
   <header>
     <h1>Intake Skill Dashboard</h1>
-    <div class="subhead">Local monitor for Voice Memos sync, cron, ASR output, reports, and logs. <button class="button" id="refresh">Refresh</button></div>
+    <div class="subhead">Local monitor for Voice Memos sync, LaunchAgent automation, ASR output, reports, and logs. <button class="button" id="refresh">Refresh</button></div>
   </header>
   <main>
     <div class="grid metrics">
@@ -670,7 +681,7 @@ DASHBOARD_HTML = """<!doctype html>
           <div id="processes"></div>
         </section>
         <section>
-          <h2>Cron Log Tail</h2>
+          <h2>Automation Log Tail</h2>
           <pre id="logTail">Loading...</pre>
         </section>
       </div>
@@ -743,8 +754,22 @@ DASHBOARD_HTML = """<!doctype html>
     async function loadStatus() {
       const response = await fetch("/api/status", { cache: "no-store" });
       const data = await response.json();
-      el("cronValue").replaceChildren(statusNode(data.cron.active, data.cron.active ? "Installed" : "Not installed"));
-      el("cronDetail").textContent = data.cron.active ? `At ${data.cron.schedule_time || "unknown"}, processes previous day, next ${data.cron.next_run}` : "No automation is installed.";
+      const launchdActive = data.launchd && data.launchd.loaded;
+      const launchdInstalled = data.launchd && data.launchd.installed;
+      const cronActive = data.cron && data.cron.active;
+      if (launchdActive) {
+        el("cronValue").replaceChildren(statusNode(true, "LaunchAgent"));
+        el("cronDetail").textContent = "03:00 processing, 08:00 email, wake catch-up enabled.";
+      } else if (launchdInstalled) {
+        el("cronValue").replaceChildren(statusNode(false, "LaunchAgent issue"));
+        el("cronDetail").textContent = data.launchd.error || "LaunchAgent plist exists but is not loaded.";
+      } else if (cronActive) {
+        el("cronValue").replaceChildren(statusNode(false, "Legacy cron"));
+        el("cronDetail").textContent = `Legacy cron at ${data.cron.schedule_time || "unknown"}; sleep can skip runs.`;
+      } else {
+        el("cronValue").replaceChildren(statusNode(false, "Not installed"));
+        el("cronDetail").textContent = "No automation is installed.";
+      }
       if (data.cron.schedule_time) el("scheduleTime").value = data.cron.schedule_time;
       el("lastRunValue").textContent = data.runtime.running ? "Running" : data.log.summary.status;
       el("lastRunDetail").textContent = data.log.summary.last_marker || data.log.latest_update || "No run log yet";
@@ -816,6 +841,8 @@ DASHBOARD_HTML = """<!doctype html>
       renderPairs(el("operations"), [
         ["runtime", data.runtime.running ? "running" : "idle"],
         ["last_error", data.log.summary.last_error || "none"],
+        ["launchd", data.launchd.loaded ? "loaded" : (data.launchd.installed ? "installed, not loaded" : "not installed")],
+        ["scheduler_state", data.scheduler.state_exists ? `updated ${data.scheduler.updated_at || "unknown"}` : "missing"],
         ["awake", data.awake.active ? `on, pid ${data.awake.pid}` : "off"],
         ["archive", data.archive.exists ? `${data.archive.verified_days} verified days` : "missing"],
         ["cleanup_candidates", data.archive.cleanup_candidates.exists ? `${data.archive.cleanup_candidates.count} source files listed` : "none"],
@@ -834,7 +861,7 @@ DASHBOARD_HTML = """<!doctype html>
       el("awakeStatus").textContent = data.awake.active ? `Awake on, pid ${data.awake.pid}` : "Awake off";
       el("tmpStatus").textContent = `${data.tmp.entries} tmp entries`;
       el("cleanupStatus").textContent = data.archive.cleanup_candidates.exists ? `${data.archive.cleanup_candidates.count} Voice Memos candidates` : "No cleanup list";
-      el("logTail").textContent = data.log.tail.length ? data.log.tail.join("\\n") : "No cron log exists yet. It will appear after the first scheduled run.";
+      el("logTail").textContent = data.log.tail.length ? data.log.tail.join("\\n") : "No automation log exists yet. It will appear after the first scheduled run.";
     }
     el("refresh").addEventListener("click", loadStatus);
     el("runNow").addEventListener("click", () => postAction("/api/run-now"));

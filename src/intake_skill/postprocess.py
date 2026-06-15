@@ -113,7 +113,8 @@ def run_codex_postprocess(data_dir: Path, day: str) -> dict[str, object]:
     command = [
         "codex",
         "exec",
-        "--full-auto",
+        "--sandbox",
+        "workspace-write",
         "-c",
         "model_reasoning_effort=low",
         prompt_path.read_text(encoding="utf-8"),

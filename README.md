@@ -5,10 +5,10 @@ Intake Skill turns Apple Voice Memos that have already synced to a Mac into date
 This repo is meant to be installed by an AI agent as a project-local skill, not as a standard global Codex skill. Give the agent this URL from the workspace where you want the skill to live:
 
 ```text
-https://github.com/grapeot/intake-skill
+https://github.com/raucvr/intake-skill
 ```
 
-Ask it: "Install this repo for me: https://github.com/grapeot/intake-skill". The agent should clone the repo under the current folder, normally at `skills/intake-skill`, install Python dependencies, install `mlx-qwen3-asr`, tell the user that the first speech-model download may take a little while, transcribe synthetic sample audio, run sync, ASR, and Codex postprocessing end to end, show where the sample outputs were written, and then explain the optional nightly automatic run in plain language.
+Ask it: "Install this repo for me: https://github.com/raucvr/intake-skill". The agent should clone the repo under the current folder, normally at `skills/intake-skill`, install Python dependencies, install `mlx-qwen3-asr`, tell the user that the first speech-model download may take a little while, transcribe synthetic sample audio, run sync, ASR, and Codex postprocessing end to end, show where the sample outputs were written, and then explain the optional nightly automatic run in plain language.
 
 The detailed installer and operating guide lives in [`skills/skill_intake.md`](skills/skill_intake.md). Human readers normally do not need to run commands from this README; the skill file contains the exact playbook an AI agent should follow.
 
@@ -39,14 +39,16 @@ python -m intake_skill run-day --date YYYYMMDD --asr-engine mlx --postprocess-en
 python -m intake_skill archive-day --date YYYYMMDD --dry-run
 python -m intake_skill retention --dry-run
 python -m intake_skill email-daily --date YYYYMMDD --to you@example.com --dry-run
-python -m intake_skill install-email-cron --to you@example.com --dry-run
+python -m intake_skill scheduled-run --force --email-dry-run --to you@example.com
+python -m intake_skill install-launchd --to you@example.com --dry-run
+python -m intake_skill scheduler-status
 python -m intake_skill dashboard
 ```
 
 Most operators use one of two modes:
 
 - manual mode: run `run-day` when they want the latest Voice Memos processed
-- scheduled mode: install cron once, then use the dashboard to monitor status and trigger manual catch-up runs when needed
+- scheduled mode: install the LaunchAgent once, then use `scheduler-status` or the dashboard to monitor catch-up state
 
 Generated files live under:
 
@@ -72,11 +74,11 @@ Verified cloud archive files live under:
 
 MLX Qwen3 ASR is intended to run locally after `mlx-qwen3-asr` and the `Qwen/Qwen3-ASR-1.7B` model are installed. The default ASR path uses one automatic multilingual pass, so mixed Chinese, English, and Japanese notes do not need three separate transcriptions. Codex postprocessing is the default AI summarization path for this workflow and uses the operator's configured local Codex CLI. Installer agents should validate Codex postprocessing on synthetic sample audio during setup.
 
-The nightly automatic run is optional and should be enabled only after the operator confirms it. The managed default schedule is 03:00 local time and processes the previous day's Voice Memos. After ASR and Codex postprocessing succeed, `run-day` attempts to archive the processed day to iCloud Drive and then applies retention. Local Intake audio defaults to 30 hot days; verified iCloud Drive archives default to 365 days. If archive verification fails or the iCloud Drive path is unavailable, the run records a warning and does not delete local audio. If enabled, the Mac must stay awake at the scheduled time, remain plugged in or otherwise powered, and Voice Memos must keep syncing often enough for new recordings to appear locally.
+The nightly automatic run is optional and should be enabled only after the operator confirms it. The primary managed automation is a macOS LaunchAgent. It checks at 03:00 local time, processes the previous day's Voice Memos, archives verified outputs, and applies retention after successful postprocessing. It checks again at 08:00 to send the previous day's daily HTML report. LaunchAgent calendar triggers run after the Mac wakes if the scheduled time was missed, and `scheduled-run` records per-day state under `logs/scheduler_state.json` so successful work is not duplicated. Local Intake audio defaults to 30 hot days; verified iCloud Drive archives default to 365 days. If archive verification fails or the iCloud Drive path is unavailable, the run records a warning and does not delete local audio.
 
 Optional Gmail delivery sends the previous day's `daily_YYYYMMDD.html` as an HTML attachment at 08:00. It can use the Gmail API with the send-only OAuth scope, or Gmail SMTP with an app password stored in macOS Keychain. Personal Gmail API sending requires an OAuth Desktop app credentials JSON; service account keys are rejected. The email job does not rerun ASR or Codex; it only sends an already-generated report and skips if the HTML file is missing.
 
-Cron runs with a minimal environment. The managed cron lines set a stable `PATH` that includes common Homebrew locations so tools such as `ffmpeg` and `ffprobe` can be found during scheduled runs.
+Legacy cron commands remain for compatibility, but the recommended automation path is LaunchAgent because cron skips jobs while the Mac is asleep. The LaunchAgent uses a stable `PATH` that includes common Homebrew locations so tools such as `ffmpeg` and `ffprobe` can be found during scheduled runs.
 
 ## Local Dashboard
 
@@ -90,21 +92,20 @@ python -m intake_skill dashboard
 
 The dashboard binds to `127.0.0.1:8765` by default. It is a local control surface for understanding how the pieces fit together:
 
-- cron installation state, configured daily run time, and next scheduled run for the previous day
+- LaunchAgent installation/loading state, scheduler state, and any legacy cron warning
 - whether an intake, MLX Qwen3 ASR, or Codex postprocess process is currently running
 - today's Voice Memos sync queue, including copy, convert, and skip actions
 - recent processed days, audio counts, total audio duration, transcript rows and characters, generated report text, and report availability
 - archive root, verified archive count, retention defaults, and latest Voice Memos cleanup candidate count
 - key local paths for source Voice Memos, generated data, archive, and logs
-- cron log tail plus a simple last-run status and last error summary
+- automation log tail plus a simple last-run status and last error summary
 - temporary workspace size under `tmp/`
 
 The dashboard also includes local controls:
 
 - `Generate now`: run today's full `sync -> ASR -> Codex postprocess` pipeline immediately
 - report links: open generated daily HTML reports from the recent-days table
-- `Set schedule`: change the managed daily cron trigger time
-- `Disable cron`: remove the managed Intake Skill cron entry while preserving unrelated crontab lines
+- legacy cron controls: change or remove older managed cron entries while preserving unrelated crontab lines
 - `Keep Mac awake`: start `caffeinate -i -s`, allowing the display to sleep while preventing system idle sleep
 - `Stop awake mode`: stop the dashboard-managed `caffeinate` process
 - `Apply retention`: prune only verified old local Intake `.m4a` copies and expired cloud archive day folders
@@ -112,7 +113,7 @@ The dashboard also includes local controls:
 - `Open cleanup list`: open the latest manual Voice Memos cleanup candidate list
 - `Clean tmp`: remove temporary files under this repo's `tmp/` directory without deleting `data/`
 
-The dashboard is not a cloud service and does not run unless started. Its controls operate on local macOS primitives: `crontab`, `caffeinate`, local files, and the repo's Python CLI. Cron itself is separate from the dashboard; once installed, cron can run the pipeline even if the dashboard and Codex app are closed, provided the Mac is awake.
+The dashboard is not a cloud service and does not run unless started. Its controls operate on local macOS primitives: LaunchAgent/launchctl status, `crontab` compatibility controls, `caffeinate`, local files, and the repo's Python CLI. Once installed, the LaunchAgent can run the pipeline even if the dashboard and Codex app are closed.
 
 Dashboard binding guidance:
 
