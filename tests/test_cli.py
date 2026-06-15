@@ -58,6 +58,17 @@ def test_parser_accepts_required_commands() -> None:
     smtp_email_cron_args = parser.parse_args(["install-email-cron", "--dry-run", "--to", "reader@example.com", "--transport", "smtp", "--smtp-user", "sender@example.com"])
     assert smtp_email_cron_args.transport == "smtp"
     assert smtp_email_cron_args.smtp_user == "sender@example.com"
+    scheduled_args = parser.parse_args(["scheduled-run", "--force", "--email-dry-run", "--asr-engine", "mock", "--postprocess-engine", "mock"])
+    assert scheduled_args.command == "scheduled-run"
+    assert scheduled_args.date == "yesterday"
+    assert scheduled_args.force is True
+    assert scheduled_args.email_dry_run is True
+    launchd_args = parser.parse_args(["install-launchd", "--dry-run", "--to", "reader@example.com", "--transport", "smtp", "--smtp-user", "sender@example.com"])
+    assert launchd_args.command == "install-launchd"
+    assert launchd_args.dry_run is True
+    assert launchd_args.transport == "smtp"
+    assert parser.parse_args(["scheduler-status"]).command == "scheduler-status"
+    assert parser.parse_args(["uninstall-launchd", "--dry-run"]).command == "uninstall-launchd"
     dashboard_args = parser.parse_args(["dashboard", "--port", "8766"])
     assert dashboard_args.command == "dashboard"
     assert dashboard_args.port == 8766

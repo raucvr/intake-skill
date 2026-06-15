@@ -20,11 +20,13 @@ Initial setup requires real ASR validation. The AI-facing install playbook instr
 
 MLX Qwen3 ASR and Codex postprocessing are runtime integrations. They are loaded dynamically or invoked through subprocesses, which keeps base package installation lightweight. MLX mode leaves language detection on `auto` by default, records detected languages in `transcript_YYYYMMDD.meta.json`, and supports forced language only when explicitly requested. Codex mode uses file-response prompting: the CLI reads `prompts/codex_postprocess.md`, combines it with concrete input and output paths, and adds prompt-injection guardrails that treat transcript content as untrusted source data. The Codex subprocess does not pass a model flag, so the local Codex CLI uses the user's configured default model.
 
-## Decision 5: Cron Appends, Never Replaces
+## Decision 5: LaunchAgent Is Primary Automation
 
-`install-cron` reads the current crontab, writes a timestamped backup under `logs/`, and appends one marked 03:00 line if absent. The cron line runs `run-day --date yesterday --asr-engine mlx --postprocess-engine codex`. It does not rewrite unrelated user cron entries except through the normal append operation.
+`install-launchd` writes a user LaunchAgent under `~/Library/LaunchAgents/` with `RunAtLoad` and two `StartCalendarInterval` entries: 03:00 for processing and 08:00 for delivery. The LaunchAgent invokes `scheduled-run --date yesterday`, not a shell script. This is the preferred path because launchd calendar triggers fire after wake when the Mac slept through the original time, while cron skips those invocations.
 
-`install-email-cron` follows the same append-and-back-up policy with a separate marker and log file. It runs `email-daily --date yesterday --to EMAIL` at 08:00, after the 03:00 processing job has had time to generate the previous day's report. In SMTP mode the cron line includes `--transport smtp --smtp-user EMAIL`, but never includes the app password. The email job never reruns sync, ASR, or Codex.
+`scheduled-run` is the idempotent background entrypoint. It records per-day process/email state in `logs/scheduler_state.json`, uses a lock file to prevent concurrent ASR/Codex/email runs, processes before email when both jobs are due, and treats email as read-only delivery of an existing report. Successful process and email jobs are not repeated for the same day. Missing reports or temporary Keychain failures are recorded without marking the day as sent.
+
+Legacy `install-cron` and `install-email-cron` remain for compatibility. `install-launchd --apply` removes this repo's managed cron lines only after the LaunchAgent loads successfully, preserving unrelated crontab entries and backing up the previous crontab.
 
 ## Decision 6: iCloud Drive Archive, Not Voice Memos Source Deletion
 
@@ -34,4 +36,4 @@ The CLI does not delete Voice Memos source files. It can generate manual cleanup
 
 ## Runtime Defaults
 
-Mock mode is retained for tests and explicit debugging. MLX mode stays local if the installed ASR library does. Codex mode uses the operator's configured Codex CLI and is the default postprocessing path for this workflow. Archive and retention run after successful `run-day` postprocessing; archive warnings do not invalidate the generated reports but do prevent local audio pruning. Gmail delivery is optional, supports Gmail API send-only OAuth or Gmail SMTP app passwords stored in Keychain, rejects service account keys for personal Gmail sending, sends the daily HTML report as an attachment, and skips missing reports without sending mail.
+Mock mode is retained for tests and explicit debugging. MLX mode stays local if the installed ASR library does. Codex mode uses the operator's configured Codex CLI and is the default postprocessing path for this workflow. Archive and retention run after successful `run-day` postprocessing; archive warnings do not invalidate the generated reports but do prevent local audio pruning. Gmail delivery is optional, supports Gmail API send-only OAuth or Gmail SMTP app passwords stored in Keychain, rejects service account keys for personal Gmail sending, sends the daily HTML report as an attachment, and skips missing reports without sending mail. Executable Gherkin scenarios describe and test the pipeline-level expectations.

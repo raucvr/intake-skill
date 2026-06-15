@@ -15,7 +15,7 @@ Install this repo for me: https://github.com/grapeot/intake-skill
 
 The job is complete only after the repo is cloned as a project-local skill, the local CLI is installed, tests pass, real local ASR has been installed and verified, a sample audio file has gone through sync, MLX Qwen3 ASR, and Codex postprocessing end to end, the operator has been shown where the output files are, and the operator has made an explicit choice about the optional nightly automatic run.
 
-When talking to the operator, keep the cognitive burden low. Prefer phrases like "nightly automatic run", "runs every night", or "daily background run" instead of leading with terms such as "cron", "cron job", or "crontab". Use the technical terms only when showing exact commands, errors, or backup files. Explain setup as: "I can set this up to run once every night while your Mac is awake."
+When talking to the operator, keep the cognitive burden low. Prefer phrases like "nightly automatic run", "runs every night", or "daily background run" instead of leading with terms such as "LaunchAgent", "cron", "cron job", or "crontab". Use the technical terms only when showing exact commands, errors, or backup files. Explain setup as: "I can set this up to catch up automatically after your Mac wakes."
 
 ## Scope and Runtime Defaults
 
@@ -115,7 +115,7 @@ assert metadata.exists()
 print(f"ASR transcript ok: {transcript}")
 print(f"ASR metadata ok: {metadata}")
 PY
-codex exec --full-auto -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
+codex exec --sandbox workspace-write -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
 python -m intake_skill postprocess --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --engine codex
 python -m intake_skill archive-day --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --date "$VALIDATION_DAY"
 python -m intake_skill retention --source "$VALIDATION_SOURCE" --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --repo-root . --dry-run
@@ -148,7 +148,7 @@ Codex uses the user's configured default model. The CLI must not pass a hardcode
 Before running real Voice Memos through Codex, verify the CLI with a trivial non-private prompt:
 
 ```bash
-codex exec --full-auto -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
+codex exec --sandbox workspace-write -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
 ```
 
 If this fails, leave Codex disabled and record the exact failure. If it succeeds, continue with synthetic-sample Codex validation.
@@ -207,15 +207,18 @@ Do not delete source files under the Voice Memos container. The retention comman
 
 ## Nightly Automatic Run
 
-The nightly automatic run is optional. Install it only after the user confirms this Mac should run Intake Skill every night. In user-facing conversation, describe this as "a small job that runs once each night while your Mac is awake"; do not lead with "cron".
+The nightly automatic run is optional. Install it only after the user confirms this Mac should run Intake Skill every night and send the report if email delivery is configured. In user-facing conversation, describe this as "a small background job that catches up after your Mac wakes"; do not lead with "LaunchAgent" or "cron".
 
 First preview what would be installed and where the backup would go:
 
 ```bash
-python -m intake_skill install-cron --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
 ```
 
-Before installing for real, back up the current schedule file yourself as an extra operator-visible checkpoint:
+If the operator does not want email, do not install automation yet; `scheduled-run` expects a recipient for the 08:00 delivery check. Keep using manual `run-day` until a delivery surface is chosen.
+
+Before installing for real, back up the current schedule file yourself as an extra operator-visible checkpoint. This is for migration safety only; LaunchAgent is the primary automation path:
 
 ```bash
 mkdir -p logs
@@ -225,12 +228,14 @@ crontab -l > logs/crontab_manual_backup_$(date +%Y%m%d_%H%M%S).txt 2>/dev/null |
 Then install only after confirmation:
 
 ```bash
-python -m intake_skill install-cron
+python -m intake_skill install-launchd --to USER_EMAIL --apply
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
+python -m intake_skill scheduler-status
 ```
 
-The CLI also writes a timestamped backup under `logs/crontab_backup_*.txt` and appends one marked line if absent. The default managed line runs at 03:00 and processes `--date yesterday`. Append only; never replace the user's existing schedule. Do not install the nightly run during tests or documentation-only changes.
+The CLI writes `~/Library/LaunchAgents/com.intake-skill.scheduler.plist`, schedules 03:00 processing and 08:00 email delivery, and removes this repo's managed cron lines only after the LaunchAgent loads. It also writes a timestamped crontab backup under `logs/crontab_backup_*.txt`. Never replace the user's whole crontab. Do not install the nightly run during tests or documentation-only changes.
 
-Remind the operator that the nightly run works only when the Mac is awake at the scheduled time and Voice Memos is running or syncing often enough for the previous day's recordings to appear in the source directory. Also tell the operator that Voice Memos iCloud sync should be enabled if they rely on it, iCloud Drive should be enabled for archive storage, the Mac should be plugged in, and macOS may show a permission dialog when the schedule is installed.
+Remind the operator that LaunchAgent can catch up after sleep, but the Mac still must eventually wake, the repo path and `.venv` must remain in place, Voice Memos must sync locally, and iCloud Drive should be enabled for archive storage.
 
 ## Gmail Daily Delivery
 
@@ -251,7 +256,7 @@ One-time Gmail API authorization:
 python -m intake_skill gmail-auth --credentials ~/.intake_skill/gmail_credentials.json
 ```
 
-If Google Cloud Console or OAuth setup is blocked, Gmail SMTP with an app password is an acceptable fallback. Store the app password in macOS Keychain only; never write it into the repo, logs, cron, or `.env`:
+If Google Cloud Console or OAuth setup is blocked, Gmail SMTP with an app password is an acceptable fallback. Store the app password in macOS Keychain only; never write it into the repo, logs, LaunchAgent plist, cron, or `.env`:
 
 ```bash
 python -m intake_skill smtp-auth --user GMAIL_ADDRESS --password-stdin
@@ -266,16 +271,16 @@ python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport s
 python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS
 ```
 
-Only after the operator confirms receiving the test email, install the morning delivery job:
+Only after the operator confirms receiving the test email, install the LaunchAgent. It handles both 03:00 processing and 08:00 report delivery:
 
 ```bash
-python -m intake_skill install-email-cron --to USER_EMAIL --dry-run
-python -m intake_skill install-email-cron --to USER_EMAIL --apply
-python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
-python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
+python -m intake_skill install-launchd --to USER_EMAIL --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --apply
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
 ```
 
-The managed email line runs at 08:00 and sends `--date yesterday --to USER_EMAIL` to `logs/intake_email.log`. In SMTP mode the cron line includes the sender account but not the app password; the password is read from Keychain at send time. It is separate from the 03:00 processing line. If the report is missing because the 03:00 run skipped or failed, `email-daily` returns `status: skipped` and sends nothing.
+The LaunchAgent invokes `scheduled-run --date yesterday`. At or after 03:00 it processes yesterday; at or after 08:00 it sends the existing daily HTML. In SMTP mode the plist includes the sender account but not the app password; the password is read from Keychain at send time. If the report is missing because processing skipped or failed, `email-daily` returns `status: skipped` and sends nothing.
 
 ## Debug Playbook
 
@@ -305,11 +310,11 @@ Confirm `data/YYYYMMDD/` contains at least one `.m4a`. Run `python -m intake_ski
 
 ### Codex unavailable
 
-Run `which codex` and the trivial `codex exec --full-auto -c model_reasoning_effort=low "Reply with exactly: intake codex ok"` prompt. If either fails, keep `postprocess --engine codex` disabled. Mock postprocess remains available for local validation.
+Run `which codex` and the trivial `codex exec --sandbox workspace-write -c model_reasoning_effort=low "Reply with exactly: intake codex ok"` prompt. If either fails, keep `postprocess --engine codex` disabled. Mock postprocess remains available for local validation.
 
 ### Nightly Run Did Not Run
 
-Check `crontab -l` for the `# intake_skill nightly run` marker and confirm it includes `--date yesterday`. Inspect `logs/intake_cron.log`. Confirm the repo `.venv/bin/python` path still exists, the Mac was awake, and the previous day's Voice Memos had synced files before the 03:00 run. Do not reinstall the nightly run by replacing the whole schedule; rerun `install-cron --dry-run` and compare the marker.
+Run `python -m intake_skill scheduler-status` and inspect `logs/scheduler_state.json`, `logs/intake_launchd.out.log`, and `logs/intake_launchd.err.log`. Confirm `~/Library/LaunchAgents/com.intake-skill.scheduler.plist` exists, `launchctl print gui/$(id -u)/com.intake-skill.scheduler` can see it, the repo `.venv/bin/python` path still exists, and Voice Memos synced files for the target day. If legacy cron markers still exist, rerun `install-launchd --dry-run` and compare what it will remove; do not replace the whole crontab.
 
 ### Output files are missing
 
@@ -327,6 +332,7 @@ python -m intake_skill sync [--source PATH] [--data-dir PATH] [--date YYYYMMDD|t
 python -m intake_skill asr [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--engine mock|mlx] [--language auto|LANG] [--mock-text TEXT]
 python -m intake_skill postprocess [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--engine mock|codex]
 python -m intake_skill run-day [--source PATH] [--data-dir PATH] [--archive-dir PATH] [--date YYYYMMDD|today|yesterday] [--asr-engine mock|mlx] [--asr-language auto|LANG] [--postprocess-engine mock|codex] [--mock-text TEXT] [--dry-run-sync]
+python -m intake_skill scheduled-run [--source PATH] [--data-dir PATH] [--archive-dir PATH] [--date YYYYMMDD|today|yesterday] [--process-after HH:MM] [--email-after HH:MM] [--force] [--email-dry-run] [--to EMAIL] [--transport gmail-api|smtp] [--smtp-user EMAIL]
 python -m intake_skill archive-day [--data-dir PATH] [--archive-dir PATH] [--date YYYYMMDD|today|yesterday] [--dry-run]
 python -m intake_skill retention [--source PATH] [--data-dir PATH] [--archive-dir PATH] [--hot-days N] [--cloud-days N] (--dry-run|--apply)
 python -m intake_skill install-cron [--repo-root PATH] [--dry-run]
@@ -334,6 +340,9 @@ python -m intake_skill gmail-auth [--credentials PATH] [--token PATH]
 python -m intake_skill smtp-auth --user EMAIL [--keychain-service NAME] --password-stdin
 python -m intake_skill email-daily [--data-dir PATH] [--date YYYYMMDD|today|yesterday] [--to EMAIL] [--from-email EMAIL] [--token PATH] [--transport gmail-api|smtp] [--smtp-user EMAIL] [--dry-run]
 python -m intake_skill install-email-cron [--repo-root PATH] [--to EMAIL] [--from-email EMAIL] [--transport gmail-api|smtp] [--smtp-user EMAIL] (--dry-run|--apply)
+python -m intake_skill install-launchd [--repo-root PATH] [--to EMAIL] [--from-email EMAIL] [--transport gmail-api|smtp] [--smtp-user EMAIL] (--dry-run|--apply)
+python -m intake_skill scheduler-status [--repo-root PATH]
+python -m intake_skill uninstall-launchd [--repo-root PATH] (--dry-run|--apply)
 python -m intake_skill make-sample-audio --output PATH [--seconds N]
 ```
 
@@ -372,7 +381,7 @@ data/YYYYMMDD/daily_YYYYMMDD.html
 data/YYYYMMDD/meetings/*.md
 ```
 
-Existing synced audio destinations are skipped rather than overwritten. Nightly-run schedule backups live under `logs/crontab_backup_*.txt`; nightly-run output goes to `logs/intake_cron.log`.
+Existing synced audio destinations are skipped rather than overwritten. LaunchAgent schedule state lives in `logs/scheduler_state.json`; background output goes to `logs/intake_launchd.out.log` and `logs/intake_launchd.err.log`. Legacy cron backups live under `logs/crontab_backup_*.txt`.
 
 Archive writes:
 
@@ -382,4 +391,4 @@ Archive writes:
 
 The manifest records each copied file's relative path, source path, destination path, byte size, and sha256. Repeating an archive with identical destination files skips them; a destination hash mismatch is a hard error. Retention writes Voice Memos cleanup candidate lists under `logs/` but never deletes source Voice Memos files.
 
-Gmail delivery reads `data/YYYYMMDD/daily_YYYYMMDD.html` and sends it as an attachment named `daily_YYYYMMDD.html`. OAuth credentials and tokens default to `~/.intake_skill/`, not the repo. Morning email output goes to `logs/intake_email.log`.
+Gmail delivery reads `data/YYYYMMDD/daily_YYYYMMDD.html` and sends it as an attachment named `daily_YYYYMMDD.html`. OAuth credentials and tokens default to `~/.intake_skill/`, not the repo. LaunchAgent delivery output goes through the scheduler logs; direct `email-daily` still prints JSON for manual runs.

@@ -48,7 +48,7 @@ assert metadata.exists()
 print(f"ASR transcript ok: {transcript}")
 print(f"ASR metadata ok: {metadata}")
 PY
-codex exec --full-auto -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
+codex exec --sandbox workspace-write -c model_reasoning_effort=low "Reply with exactly: intake codex ok"
 python -m intake_skill postprocess --data-dir "$VALIDATION_DATA" --date "$VALIDATION_DAY" --engine codex
 python -m intake_skill archive-day --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --date "$VALIDATION_DAY"
 python -m intake_skill retention --source "$VALIDATION_SOURCE" --data-dir "$VALIDATION_DATA" --archive-dir "$VALIDATION_ARCHIVE" --repo-root . --dry-run
@@ -63,13 +63,14 @@ Preview real Voice Memos sync before running it:
 python -m intake_skill sync --dry-run
 ```
 
-If the operator wants daily automatic processing, describe it as "a small job that runs every night while your Mac is awake." Mention that macOS may show a permission prompt and they should allow it. Then preview, back up, and install the schedule:
+If the operator wants daily automatic processing, describe it as "a small job that catches up after your Mac wakes." Mention that macOS may show a permission prompt and they should allow it. Then preview, back up, and install the LaunchAgent schedule:
 
 ```bash
-python -m intake_skill install-cron --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --dry-run
 mkdir -p logs
 crontab -l > logs/crontab_manual_backup_$(date +%Y%m%d_%H%M%S).txt 2>/dev/null || true
-python -m intake_skill install-cron
+python -m intake_skill install-launchd --to USER_EMAIL --apply
+python -m intake_skill scheduler-status
 ```
 
 If the operator wants Gmail as the primary reading surface, explain that it sends the generated `daily_YYYYMMDD.html` as an attachment at 08:00 and does not rerun ASR or Codex. The Gmail API path uses a Gmail OAuth desktop credential with the send-only scope; keep credentials and token files under `~/.intake_skill/`, outside the repo. If the user provides a Google `service_account` key, stop and ask for an OAuth Desktop app credentials JSON. First authorize and send one test email for an existing report:
@@ -80,7 +81,7 @@ python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --dry-run
 python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL
 ```
 
-If Google Cloud Console or OAuth setup is blocked, use Gmail SMTP with an app password stored in macOS Keychain. Never place the app password in repo files, logs, or cron:
+If Google Cloud Console or OAuth setup is blocked, use Gmail SMTP with an app password stored in macOS Keychain. Never place the app password in repo files, logs, LaunchAgent plists, or cron:
 
 ```bash
 python -m intake_skill smtp-auth --user GMAIL_ADDRESS --password-stdin
@@ -88,11 +89,11 @@ python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport s
 python -m intake_skill email-daily --date YYYYMMDD --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS
 ```
 
-Install the morning delivery schedule only after the operator confirms receiving the test email:
+Install the LaunchAgent schedule only after the operator confirms receiving the test email:
 
 ```bash
-python -m intake_skill install-email-cron --to USER_EMAIL --dry-run
-python -m intake_skill install-email-cron --to USER_EMAIL --apply
-python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
-python -m intake_skill install-email-cron --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
+python -m intake_skill install-launchd --to USER_EMAIL --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --apply
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --dry-run
+python -m intake_skill install-launchd --to USER_EMAIL --transport smtp --smtp-user GMAIL_ADDRESS --apply
 ```

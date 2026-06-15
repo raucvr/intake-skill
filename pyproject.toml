@@ -10,6 +10,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0,<9",
+    "pytest-bdd>=8.0,<9",
 ]
 qwen-asr = [
     "mlx-qwen3-asr>=0.3.2",
@@ -25,6 +26,7 @@ intake-skill = "intake_skill.cli:main"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+bdd_features_base_dir = "features"
 
 [build-system]
 requires = ["setuptools>=68"]

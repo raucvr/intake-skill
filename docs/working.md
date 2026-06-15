@@ -2,6 +2,26 @@
 
 ## Changelog
 
+### 2026-06-12 (second pass, after live backfill of 20260611)
+
+- Fixed scheduler state timestamps: `scheduled_run` stamped every job update with the clock captured at run start, so a 94-minute live backfill showed identical `completed_at` values for process and email. State updates now read the live clock per update unless a deterministic `now` is injected for tests.
+- Migrated the Codex postprocess invocation from the deprecated `codex exec --full-auto` to `codex exec --sandbox workspace-write` (observed deprecation warning during the live 20260611 backfill), updating code, unit tests, and all docs/installer references.
+- Added two Gherkin scenarios: state timestamps reflect actual per-job completion on an advancing clock, and the Codex command uses the supported sandbox flag with no deprecated flags.
+- Live validation: manual `scheduled-run --date 20260611 --force` on a 9.6-hour 284MB recording completed in ~94 minutes (ASR ~92 min at ~6.3x real time across 5 detected languages and 1153 rows, Codex report ~107s, verified iCloud archive, SMTP email sent). `python -m pytest -q` passed with 88 tests, 26 executable Gherkin scenarios.
+
+### 2026-06-12
+
+- Changed the 08:00 email job from silently skipping a missing report to self-diagnosing: when the day's process state is `skipped` (genuinely no Voice Memos), `scheduled-run` now sends a "Daily Intake YYYYMMDD: no recordings" notice with no attachment; when recordings exist but the nightly run was missed, the existing 08:00 catch-up processes the day first and then sends the real report. Added `build_empty_day_email`, an `empty_day_notice` flag on `email_daily`, an `email-daily --notify-empty` CLI flag, and `empty_day_notice` in the sanitized scheduler state summary.
+- Threaded the scheduler's `now` into retention (`run_day_pipeline(now=...)` -> `_retention_step`) so retention decisions share the scheduler clock; this also fixed a date-sensitive BDD failure where synthetic day 20260512 crossed the 30-day hot-retention boundary on 2026-06-12 and wall-clock retention pruned the just-synced test audio.
+- Added three Gherkin acceptance scenarios: empty days email a no-new-report notice instead of silently skipping, the notice carries no attachment and no transcript content, and a missed nightly run is healed at the 08:00 email trigger with the real report attached.
+- Validation update: `python -m pytest -q` passed with 86 tests; `pytest tests/bdd -q` passed with 24 executable Gherkin scenarios.
+
+### 2026-06-10
+
+- Fixed a scheduled-run safety gap: `scheduled_run` hard-coded `archive_dir_explicit=True`, bypassing the iCloud Drive parent-availability guard for LaunchAgent runs using the default archive path. An unavailable iCloud Drive could be silently "archived" to a dead local folder and later allow retention to prune local audio. `scheduled_run` now defaults to a guarded archive and the CLI passes explicitness from `--archive-dir`/`INTAKE_ARCHIVE_DIR`, matching `run-day`.
+- Added `features/intake_safety.feature` with 13 executable Gherkin acceptance scenarios (pytest-bdd) covering permission-blocked sources, recording-stamp filing, sync idempotency, tampered/missing archive retention gates, postprocess failure isolation and retry, scheduler lock handling, schedule gating and missed-window catch-up, transcript-free email bodies, service-account rejection, Voice Memos source preservation, and the iCloud-unavailable scheduled-run regression.
+- Validation update: `python -m pytest -q` passed with 83 tests; `pytest tests/bdd -q` passed with 21 executable Gherkin scenarios. Reverting the scheduler fix makes the new iCloud-unavailable scenario fail with the exact defect symptom (archive `verified` instead of `warning`), confirming the regression test is effective.
+
 ### 2026-06-07
 
 - Added verified iCloud Drive archive support for processed Intake day folders, including `archive-day`, sha256 manifests, idempotent skips, and hash-mismatch failures.
@@ -14,6 +34,10 @@
 
 ### 2026-06-08
 
+- Added `scheduled-run` as the idempotent LaunchAgent entrypoint, with per-day process/email state, a scheduler lock, missed-time catch-up behavior, and email dry-run support for synthetic validation.
+- Added LaunchAgent install/status/uninstall support, using 03:00 and 08:00 `StartCalendarInterval` triggers plus `RunAtLoad`, and migrating managed cron lines only after successful launchd bootstrap.
+- Added executable Gherkin coverage through pytest-bdd for doctor preflight, synthetic end-to-end pipeline catch-up, empty-day skip, LaunchAgent plist safety, cron migration planning, email skip behavior, idempotency, and retention gates.
+- Validation update: `python -m pytest -q` passed with 70 tests, `pytest tests/bdd -q` passed with 8 executable Gherkin scenarios, LaunchAgent dry-run contained no password/token/secret, and synthetic `scheduled-run --force --email-dry-run` generated audio, transcript, metadata, daily HTML, meeting notes, archive manifest, and scheduler state without reading real Voice Memos or sending email.
 - Added Gmail SMTP delivery as an app-password fallback when Gmail API OAuth setup is blocked, storing app passwords in macOS Keychain through `smtp-auth` and keeping cron lines password-free.
 - Live validation update: sent `daily_20260607.html` through Gmail SMTP to the configured recipient and installed the 08:00 SMTP email cron for `--date yesterday`.
 - Validation update: `python -m pytest -q` passed with 59 tests covering Gmail API and SMTP delivery paths, Keychain app-password storage, SMTP cron construction, and the existing intake pipeline behavior.
@@ -72,3 +96,5 @@
 - Treat Daily Intake email delivery as a read-only delivery step. The 08:00 job should send or skip an existing report, never rerun ASR/Codex or mutate the day folder.
 - Personal Gmail sending needs a user-consented OAuth Desktop client. Service account keys include private-key material but are not useful for this flow without Google Workspace domain-wide delegation, so reject them before starting OAuth or writing tokens.
 - Gmail SMTP app passwords are viable for this narrow one-message-per-day delivery path. Keep them in Keychain, not environment variables, cron, logs, or repo files.
+- On macOS, LaunchAgent `StartCalendarInterval` is a better fit than cron for overnight personal automation because missed sleep-time triggers run after wake. Keep scheduler state idempotent so wake catch-up does not duplicate reports.
+- Install migrations should prove the replacement automation loaded before removing the old managed schedule; otherwise a failed bootstrap can leave the operator with no background runner.

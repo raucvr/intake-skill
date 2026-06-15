@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 
 cli = importlib.import_module("intake_skill.cli")
+scheduler = importlib.import_module("intake_skill.scheduler")
 
 
 def test_run_day_syncs_and_generates_mock_artifacts(tmp_path, capsys) -> None:
@@ -175,7 +176,7 @@ def test_run_day_does_not_archive_when_postprocess_fails(monkeypatch, tmp_path, 
     def fail_postprocess(*args, **kwargs):
         raise RuntimeError("postprocess failed")
 
-    monkeypatch.setattr(cli, "run_postprocess", fail_postprocess)
+    monkeypatch.setattr(scheduler, "run_postprocess", fail_postprocess)
 
     code = cli.main([
         "run-day",

@@ -219,6 +219,6 @@ def test_codex_postprocess_uses_configured_default_model(tmp_path: Path, monkeyp
     command = captured["command"]
     assert isinstance(command, list)
     assert summary["engine"] == "codex"
-    assert command[:3] == ["codex", "exec", "--full-auto"]
+    assert command[:4] == ["codex", "exec", "--sandbox", "workspace-write"]
     assert "-m" not in command
-    assert command[3:5] == ["-c", "model_reasoning_effort=low"]
+    assert command[4:6] == ["-c", "model_reasoning_effort=low"]

@@ -88,6 +88,24 @@ def build_daily_email(day: str, report_path: Path, to_email: str, from_email: st
     return message
 
 
+def build_empty_day_email(day: str, to_email: str, from_email: str | None = None) -> EmailMessage:
+    sender = from_email or to_email
+    message = EmailMessage()
+    message["To"] = to_email
+    message["From"] = sender
+    message["Subject"] = f"Daily Intake {day}: no recordings"
+    message.set_content(
+        "\n".join(
+            [
+                f"No Voice Memos recordings were found for {day}, so no daily report was generated.",
+                "",
+                "This is an automatic notice with no report attachment.",
+            ]
+        )
+    )
+    return message
+
+
 def encode_gmail_message(message: EmailMessage) -> str:
     return base64.urlsafe_b64encode(message.as_bytes()).decode()
 
@@ -177,6 +195,19 @@ def load_smtp_app_password(smtp_user: str, service: str) -> str:
     return password
 
 
+def smtp_app_password_exists(smtp_user: str | None, service: str) -> bool:
+    if not smtp_user:
+        return False
+    result = subprocess.run(
+        ["security", "find-generic-password", "-a", smtp_user, "-s", service],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return result.returncode == 0
+
+
 def send_via_gmail_smtp(
     message: EmailMessage,
     smtp_user: str,
@@ -211,6 +242,26 @@ def gmail_auth(credentials_path: Path, token_path: Path) -> dict[str, object]:
     }
 
 
+def _dispatch_email(
+    message: EmailMessage,
+    transport: str,
+    token_path: Path,
+    smtp_user: str | None,
+    smtp_keychain_service: str | None,
+) -> dict[str, object]:
+    if transport == "gmail-api":
+        result = send_via_gmail_api(message, token_path)
+        return {"gmail_message_id": result.get("id"), "gmail_thread_id": result.get("threadId")}
+    if transport == "smtp":
+        if not smtp_user:
+            raise ValueError("smtp transport requires --smtp-user or INTAKE_SMTP_USER")
+        service = smtp_keychain_service or "intake_skill_gmail_smtp_app_password"
+        smtp_password = load_smtp_app_password(smtp_user, service)
+        result = send_via_gmail_smtp(message, smtp_user, smtp_password)
+        return {"smtp_host": result.get("smtp_host"), "smtp_port": result.get("smtp_port")}
+    raise ValueError(f"unsupported email transport: {transport}")
+
+
 def email_daily(
     data_dir: Path,
     day: str,
@@ -221,11 +272,11 @@ def email_daily(
     smtp_user: str | None = None,
     smtp_keychain_service: str | None = None,
     dry_run: bool = False,
+    empty_day_notice: bool = False,
 ) -> dict[str, object]:
     if not to_email:
         raise ValueError("email-daily requires --to or INTAKE_GMAIL_TO")
     report_path = daily_html_path(data_dir, day)
-    attachment_filename = report_path.name
     summary: dict[str, object] = {
         "command": "email-daily",
         "day": day,
@@ -234,34 +285,23 @@ def email_daily(
         "from_email": from_email or smtp_user or to_email,
         "subject": f"Daily Intake {day}",
         "report_path": str(report_path),
-        "attachment_filename": attachment_filename,
+        "attachment_filename": report_path.name,
         "transport": transport,
     }
-    if not report_path.exists():
+    report_missing = not report_path.exists()
+    if report_missing and not empty_day_notice:
         return {**summary, "status": "skipped", "reason": "daily html not found"}
+    if report_missing:
+        summary["subject"] = f"Daily Intake {day}: no recordings"
+        summary["attachment_filename"] = None
+        summary["empty_day_notice"] = True
     if dry_run:
         return {**summary, "status": "planned"}
 
-    if transport == "gmail-api":
-        message = build_daily_email(day, report_path, to_email, from_email)
-        result = send_via_gmail_api(message, token_path)
-        return {
-            **summary,
-            "status": "sent",
-            "gmail_message_id": result.get("id"),
-            "gmail_thread_id": result.get("threadId"),
-        }
-    if transport == "smtp":
-        if not smtp_user:
-            raise ValueError("smtp transport requires --smtp-user or INTAKE_SMTP_USER")
-        service = smtp_keychain_service or "intake_skill_gmail_smtp_app_password"
-        smtp_password = load_smtp_app_password(smtp_user, service)
-        message = build_daily_email(day, report_path, to_email, from_email or smtp_user)
-        result = send_via_gmail_smtp(message, smtp_user, smtp_password)
-        return {
-            **summary,
-            "status": "sent",
-            "smtp_host": result.get("smtp_host"),
-            "smtp_port": result.get("smtp_port"),
-        }
-    raise ValueError(f"unsupported email transport: {transport}")
+    sender = from_email if transport == "gmail-api" else (from_email or smtp_user)
+    if report_missing:
+        message = build_empty_day_email(day, to_email, sender)
+    else:
+        message = build_daily_email(day, report_path, to_email, sender)
+    result = _dispatch_email(message, transport, token_path, smtp_user, smtp_keychain_service)
+    return {**summary, "status": "sent", **result}
