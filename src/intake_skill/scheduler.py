@@ -224,7 +224,7 @@ def run_day_pipeline(
     archive_dir_explicit: bool = False,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    sync_summary = sync_voice_memos(config.source_dir, config.data_dir, dry_run=dry_run_sync, day=day)
+    sync_summary = sync_voice_memos(config.source_dir, config.data_dir, dry_run=dry_run_sync, day=day, refresh_source=not dry_run_sync)
     if not audio_files_for_day(config.data_dir, day):
         skipped = {"command": "skip", "status": "skipped", "day": day, "reason": "no audio files for day", "audio_count": 0}
         return {"command": "run-day", "day": day, "steps": [sync_summary, skipped]}

@@ -2,6 +2,15 @@
 
 ## Changelog
 
+### 2026-06-16
+
+- Diagnosed a live missed report for 20260615: the 08:00 email job ran but skipped because `daily_20260615.html` did not exist, the LaunchAgent was not installed yet, and the Mac Voice Memos local database did not show the 20260615 Apple Watch recording until VoiceMemos.app was opened.
+- Added a guarded Voice Memos refresh before real `run-day`/`scheduled-run` syncs: default Voice Memos sources open `/System/Applications/VoiceMemos.app` and wait briefly so iCloud Voice Memos has a chance to materialize newly synced recordings; temp/test/non-default sources skip this refresh.
+- Added external MLX ASR segmentation for long recordings. Recordings longer than the configured segment length are split into local `.asr_segments/` m4a pieces, transcribed piece by piece, and merged back onto the original audio timeline in `transcript_YYYYMMDD.meta.json`.
+- MLX ASR now writes partial transcript CSV and metadata after each completed segment, then rewrites metadata with `status: complete` at the end. This makes all-day recordings observable while they run instead of leaving no artifact until the full ASR call returns.
+- Hardened segment generation after review feedback: ffmpeg writes each ASR segment to a same-directory temporary file, verifies it with ffprobe, and then atomically renames it into place. Existing zero-byte or unreadable segment files are rebuilt instead of being reused.
+- Validation update: `python -m pytest -q` passed with 92 tests; `git diff --check` passed; live 20260615 backfill processed a 10.96-hour Apple Watch recording into 1141 ASR rows, generated daily Markdown/HTML plus meeting notes, verified iCloud archive, and sent the SMTP email. LaunchAgent was installed and loaded, legacy cron lines were removed, and `doctor` reports status `ok`.
+
 ### 2026-06-12 (second pass, after live backfill of 20260611)
 
 - Fixed scheduler state timestamps: `scheduled_run` stamped every job update with the clock captured at run start, so a 94-minute live backfill showed identical `completed_at` values for process and email. State updates now read the live clock per update unless a deterministic `now` is injected for tests.
@@ -98,3 +107,6 @@
 - Gmail SMTP app passwords are viable for this narrow one-message-per-day delivery path. Keep them in Keychain, not environment variables, cron, logs, or repo files.
 - On macOS, LaunchAgent `StartCalendarInterval` is a better fit than cron for overnight personal automation because missed sleep-time triggers run after wake. Keep scheduler state idempotent so wake catch-up does not duplicate reports.
 - Install migrations should prove the replacement automation loaded before removing the old managed schedule; otherwise a failed bootstrap can leave the operator with no background runner.
+- Apple Voice Memos iCloud sync is lazy on Mac: a recording can exist on Watch/iPhone but be absent from the Mac Voice Memos database and source folder until VoiceMemos.app is opened and sync catches up.
+- All-day ASR needs intermediate artifacts. A single long `transcribe()` call can spend more than an hour in MLX generation without writing a transcript, which is operationally indistinguishable from a hang and makes overnight email deadlines brittle.
+- Checkpoint files need atomic writes. If a long ASR run is interrupted while creating reusable segment files, the next run must not mistake a partial audio file for valid cached work.

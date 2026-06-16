@@ -104,3 +104,36 @@ def test_discover_voice_memos_reports_unreadable_source(monkeypatch, tmp_path) -
 
     with pytest.raises(PermissionError, match="Grant Full Disk Access"):
         sync.discover_voice_memos(source)
+
+
+def test_refresh_voice_memos_source_opens_default_app(monkeypatch, tmp_path) -> None:
+    source = tmp_path / "Library" / "Group Containers" / "group.com.apple.VoiceMemos.shared" / "Recordings"
+    app = tmp_path / "VoiceMemos.app"
+    app.mkdir(parents=True)
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return Result()
+
+    monkeypatch.setattr(sync, "VOICE_MEMOS_APP_PATH", app)
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    monkeypatch.setattr(sync.time, "sleep", lambda seconds: None)
+
+    summary = sync.refresh_voice_memos_source(source, wait_seconds=3)
+
+    assert summary == {"command": "refresh-source", "status": "opened", "wait_seconds": 3}
+    assert calls == [["open", str(app)]]
+
+
+def test_refresh_voice_memos_source_skips_non_default_source(tmp_path) -> None:
+    summary = sync.refresh_voice_memos_source(tmp_path / "source", wait_seconds=0)
+
+    assert summary["status"] == "skipped"
+    assert summary["reason"] == "non-default source"

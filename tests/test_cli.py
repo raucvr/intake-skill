@@ -112,6 +112,37 @@ def test_doctor_cli_outputs_json(tmp_path, capsys) -> None:
     assert payload["archive_dir"] == str(tmp_path / "archive")
 
 
+def test_doctor_uses_launchd_smtp_user_for_keychain_check(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    seen: dict[str, str | None] = {}
+
+    monkeypatch.setattr(
+        cli,
+        "launchd_status",
+        lambda repo_root: {
+            "installed": True,
+            "loaded": True,
+            "error": None,
+            "program_arguments": ["python", "-m", "intake_skill", "scheduled-run", "--smtp-user", "sender@example.com"],
+        },
+    )
+    monkeypatch.setattr(cli, "scheduler_status", lambda repo_root: {"state_exists": False})
+    monkeypatch.setattr(cli, "read_current_crontab", lambda: "")
+
+    def fake_smtp_exists(user: str | None, service: str) -> bool:
+        seen["user"] = user
+        seen["service"] = service
+        return True
+
+    monkeypatch.setattr(cli, "smtp_app_password_exists", fake_smtp_exists)
+
+    payload = cli.doctor_payload(str(source), str(tmp_path / "data"), str(tmp_path), str(tmp_path / "archive"))
+
+    assert payload["checks"]["smtp_app_password_exists"] is True
+    assert seen["user"] == "sender@example.com"
+
+
 def test_archive_day_cli_uses_explicit_archive_dir(tmp_path, capsys) -> None:
     data = tmp_path / "data"
     day_dir = data / "20260512"

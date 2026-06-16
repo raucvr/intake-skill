@@ -191,6 +191,13 @@ def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_
     source_access = check_source_readable(config.source_dir)
     launch = launchd_status(config.repo_root)
     scheduler = scheduler_status(config.repo_root)
+    launch_args = launch.get("program_arguments", [])
+    launch_smtp_user = None
+    if isinstance(launch_args, list) and "--smtp-user" in launch_args:
+        index = launch_args.index("--smtp-user")
+        if index + 1 < len(launch_args):
+            launch_smtp_user = str(launch_args[index + 1])
+    smtp_user_for_check = config.smtp_user or launch_smtp_user
     try:
         crontab = read_current_crontab()
         legacy_cron_count = len(managed_cron_lines(crontab, config.repo_root)) + len(managed_email_cron_lines(crontab, config.repo_root)) + len(legacy_unmanaged_cron_lines(crontab, config.repo_root))
@@ -208,7 +215,7 @@ def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_
         "gmail_to_configured": bool(config.gmail_to),
         "gmail_credentials_exists": config.gmail_credentials.exists(),
         "gmail_token_exists": config.gmail_token.exists(),
-        "smtp_app_password_exists": smtp_app_password_exists(config.smtp_user, config.smtp_keychain_service),
+        "smtp_app_password_exists": smtp_app_password_exists(smtp_user_for_check, config.smtp_keychain_service),
         "launchd_installed": bool(launch["installed"]),
         "launchd_loaded": bool(launch["loaded"]),
         "scheduler_state_exists": bool(scheduler["state_exists"]),
