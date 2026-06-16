@@ -174,6 +174,92 @@ def test_mlx_asr_can_force_language_for_special_cases(tmp_path: Path, monkeypatc
     assert metadata["detected_languages"] == ["Japanese"]
 
 
+def test_mlx_asr_segments_long_audio_and_offsets_metadata(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    day = "20260512"
+    day_dir = tmp_path / day
+    day_dir.mkdir()
+    audio = day_dir / "20260512_0930_watch.m4a"
+    segment_a = day_dir / ".asr_segments" / "20260512_0930_watch" / "20260512_0930_watch.part0000.m4a"
+    segment_b = day_dir / ".asr_segments" / "20260512_0930_watch" / "20260512_0930_watch.part0001.m4a"
+    _ = audio.write_bytes(b"fake-audio")
+    captured_paths: list[str] = []
+
+    def fake_segments(path: Path, segment_seconds: int) -> list[object]:
+        assert path == audio
+        assert segment_seconds == 1200
+        return [
+            asr.AudioSegment(segment_a, audio, 0, 0.0, 1200.0),
+            asr.AudioSegment(segment_b, audio, 1, 1200.0, 2400.0),
+        ]
+
+    def fake_transcribe(path: str, **kwargs: object) -> object:
+        captured_paths.append(path)
+        return SimpleNamespace(
+            language="English",
+            chunks=[{"text": f" text from {Path(path).name} ", "language": "English", "chunk_index": 0, "start": 1.0, "end": 2.5}],
+        )
+
+    def fake_import_module(name: str) -> object:
+        assert name == "mlx_qwen3_asr"
+        return SimpleNamespace(transcribe=fake_transcribe)
+
+    monkeypatch.setattr(asr, "split_audio_for_asr", fake_segments)
+    monkeypatch.setattr(asr.importlib, "import_module", fake_import_module)
+
+    summary = asr.run_asr(tmp_path, day, engine="mlx")
+
+    assert captured_paths == [str(segment_a), str(segment_b)]
+    assert summary["segment_count"] == 2
+    metadata = json.loads(Path(str(summary["metadata_path"])).read_text(encoding="utf-8"))
+    assert metadata["status"] == "complete"
+    assert metadata["segment_seconds"] == 1200
+    assert metadata["rows"][0]["audio_file"] == str(audio)
+    assert metadata["rows"][0]["segment_file"] == str(segment_a)
+    assert metadata["rows"][0]["start"] == 1.0
+    assert metadata["rows"][0]["end"] == 2.5
+    assert metadata["rows"][1]["audio_file"] == str(audio)
+    assert metadata["rows"][1]["segment_file"] == str(segment_b)
+    assert metadata["rows"][1]["start"] == 1201.0
+    assert metadata["rows"][1]["end"] == 1202.5
+
+
+def test_split_audio_writes_segments_atomically_and_rebuilds_bad_outputs(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    audio = tmp_path / "long.m4a"
+    audio.write_bytes(b"source")
+    bad_segment = tmp_path / ".asr_segments" / "long" / "long.part0000.m4a"
+    bad_segment.parent.mkdir(parents=True)
+    bad_segment.write_bytes(b"bad")
+    ffmpeg_outputs: list[Path] = []
+
+    def fake_duration(path: Path) -> float | None:
+        if path == audio:
+            return 121.0
+        if path.name.startswith(".long.part") and path.suffix.startswith("."):
+            return 60.0
+        if path == bad_segment:
+            return None
+        return 60.0 if path.exists() and path.stat().st_size > 0 else None
+
+    def fake_run(command: list[str], **kwargs: object) -> object:
+        output = Path(command[-1])
+        ffmpeg_outputs.append(output)
+        assert output.name.startswith(".long.part")
+        output.write_bytes(b"segment")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(asr, "audio_duration_seconds", fake_duration)
+    monkeypatch.setattr(asr.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else "/usr/bin/ffprobe")
+    monkeypatch.setattr(asr.subprocess, "run", fake_run)
+
+    segments = asr.split_audio_for_asr(audio, 60)
+
+    assert len(segments) == 3
+    assert bad_segment.read_bytes() == b"segment"
+    assert [segment.audio_path.name for segment in segments] == ["long.part0000.m4a", "long.part0001.m4a", "long.part0002.m4a"]
+    assert ffmpeg_outputs
+    assert all(not output.exists() for output in ffmpeg_outputs)
+
+
 def test_mock_postprocess_writes_daily_html_and_meetings(tmp_path: Path) -> None:
     day = "20260512"
     day_dir = tmp_path / day

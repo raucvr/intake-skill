@@ -176,6 +176,15 @@ def uninstall_launchd(repo_root: Path, dry_run: bool, plist_path: Path | None = 
 def launchd_status(repo_root: Path, plist_path: Path | None = None) -> dict[str, object]:
     path = plist_path or launchd_plist_path()
     domain = _gui_domain()
+    program_arguments: list[str] = []
+    if path.exists():
+        try:
+            payload = plistlib.loads(path.read_bytes())
+            args = payload.get("ProgramArguments", []) if isinstance(payload, dict) else []
+            if isinstance(args, list):
+                program_arguments = [str(arg) for arg in args]
+        except (OSError, plistlib.InvalidFileException):
+            program_arguments = []
     try:
         result = subprocess.run(
             ["launchctl", "print", f"{domain}/{LAUNCHD_LABEL}"],
@@ -195,6 +204,7 @@ def launchd_status(repo_root: Path, plist_path: Path | None = None) -> dict[str,
         "installed": path.exists(),
         "loaded": loaded,
         "domain": domain,
+        "program_arguments": program_arguments,
         "stdout_path": str(repo_root / "logs" / "intake_launchd.out.log"),
         "stderr_path": str(repo_root / "logs" / "intake_launchd.err.log"),
         "error": error,

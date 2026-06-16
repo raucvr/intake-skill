@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +13,9 @@ from pathlib import Path
 
 SUPPORTED_EXTENSIONS = {".m4a", ".qta"}
 VOICE_MEMO_STAMP = re.compile(r"^(?P<date>\d{8}) (?P<time>\d{6})-[A-Za-z0-9]+")
+DEFAULT_VOICE_MEMOS_SOURCE_SUFFIX = "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"
+VOICE_MEMOS_APP_PATH = Path("/System/Applications/VoiceMemos.app")
+VOICE_MEMOS_REFRESH_WAIT_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,32 @@ def ensure_source_readable(source_dir: Path) -> None:
     status = check_source_readable(source_dir)
     if status["exists"] and not status["readable"]:
         raise PermissionError(str(status["error"]))
+
+
+def is_default_voice_memos_source(source_dir: Path) -> bool:
+    normalized = str(source_dir.expanduser().resolve())
+    return normalized.endswith(DEFAULT_VOICE_MEMOS_SOURCE_SUFFIX)
+
+
+def refresh_voice_memos_source(source_dir: Path, wait_seconds: int = VOICE_MEMOS_REFRESH_WAIT_SECONDS) -> dict[str, object]:
+    if os.environ.get("INTAKE_DISABLE_VOICE_MEMOS_REFRESH") == "1":
+        return {"command": "refresh-source", "status": "skipped", "reason": "disabled by INTAKE_DISABLE_VOICE_MEMOS_REFRESH"}
+    if not is_default_voice_memos_source(source_dir):
+        return {"command": "refresh-source", "status": "skipped", "reason": "non-default source"}
+    if not VOICE_MEMOS_APP_PATH.exists():
+        return {"command": "refresh-source", "status": "warning", "reason": "VoiceMemos.app not found"}
+    result = subprocess.run(
+        ["open", str(VOICE_MEMOS_APP_PATH)],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        return {"command": "refresh-source", "status": "warning", "reason": result.stderr.strip() or "open failed"}
+    if wait_seconds > 0:
+        time.sleep(wait_seconds)
+    return {"command": "refresh-source", "status": "opened", "wait_seconds": wait_seconds}
 
 
 def recording_timestamp(path: Path) -> datetime:
@@ -123,7 +154,14 @@ def convert_qta_to_m4a(source: Path, destination: Path) -> None:
     )
 
 
-def sync_voice_memos(source_dir: Path, data_dir: Path, dry_run: bool = False, day: str | None = None) -> dict[str, object]:
+def sync_voice_memos(
+    source_dir: Path,
+    data_dir: Path,
+    dry_run: bool = False,
+    day: str | None = None,
+    refresh_source: bool = False,
+) -> dict[str, object]:
+    refresh_summary = refresh_voice_memos_source(source_dir) if refresh_source and not dry_run else None
     plan = build_sync_plan(source_dir, data_dir, day=day)
     execute_sync_plan(plan, dry_run=dry_run)
     counts = {"copy": 0, "convert": 0, "skip": 0}
@@ -137,6 +175,7 @@ def sync_voice_memos(source_dir: Path, data_dir: Path, dry_run: bool = False, da
         "day": day,
         "counts": counts,
         "items": [asdict(item) for item in plan],
+        "source_refresh": refresh_summary,
     }
 
 
