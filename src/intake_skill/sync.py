@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -1034,7 +1035,10 @@ def sync_voice_memos(
                     on_complete=lambda item: _record_completed_sync(data_dir, item),
                 )
             finally:
-                _remove_stale_sync_staging(data_dir)
+                try:
+                    _remove_stale_sync_staging(data_dir)
+                except Exception as exc:  # best-effort cleanup must not mask an in-flight sync error
+                    print(f"warning: failed to remove sync staging: {exc}", file=sys.stderr)
     counts = {"copy": 0, "convert": 0, "skip": 0}
     for item in plan:
         counts[item.action] = counts.get(item.action, 0) + 1

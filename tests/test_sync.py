@@ -404,6 +404,57 @@ def test_sync_interrupted_copy_leaves_no_partial_destination(tmp_path, monkeypat
     assert sync.build_sync_plan(source, data)[0].action == "copy"
 
 
+def test_sync_cleanup_failure_does_not_mask_sync_error(tmp_path, monkeypatch, capsys) -> None:
+    source = tmp_path / "source"
+    data = tmp_path / "data"
+    source.mkdir()
+    write_recording(source / "memo.m4a", datetime(2026, 5, 12, 9, 30))
+
+    def exploding_copy(src: Path, destination_fd: int) -> tuple[int, str]:
+        raise RuntimeError("interrupted mid-copy")
+
+    original_cleanup = sync._remove_stale_sync_staging
+    cleanup_calls = {"count": 0}
+
+    def flaky_cleanup(data_dir: Path) -> None:
+        cleanup_calls["count"] += 1
+        if cleanup_calls["count"] > 1:
+            raise RuntimeError("cleanup exploded")
+        original_cleanup(data_dir)
+
+    monkeypatch.setattr(sync, "_copy_source_to_descriptor", exploding_copy)
+    monkeypatch.setattr(sync, "_remove_stale_sync_staging", flaky_cleanup)
+
+    with pytest.raises(RuntimeError, match="interrupted mid-copy"):
+        sync.sync_voice_memos(source, data, dry_run=False)
+
+    assert "cleanup exploded" in capsys.readouterr().err
+
+
+def test_sync_cleanup_failure_alone_only_warns(tmp_path, monkeypatch, capsys) -> None:
+    source = tmp_path / "source"
+    data = tmp_path / "data"
+    source.mkdir()
+    write_recording(source / "memo.m4a", datetime(2026, 5, 12, 9, 30))
+
+    original_cleanup = sync._remove_stale_sync_staging
+    cleanup_calls = {"count": 0}
+
+    def flaky_cleanup(data_dir: Path) -> None:
+        cleanup_calls["count"] += 1
+        if cleanup_calls["count"] > 1:
+            raise RuntimeError("cleanup exploded")
+        original_cleanup(data_dir)
+
+    monkeypatch.setattr(sync, "_remove_stale_sync_staging", flaky_cleanup)
+
+    summary = sync.sync_voice_memos(source, data, dry_run=False)
+
+    assert summary["counts"]["copy"] == 1
+    assert (data / "20260512" / "20260512_0930_watch.m4a").exists()
+    assert "cleanup exploded" in capsys.readouterr().err
+
+
 def test_sync_copy_verifies_size_before_publishing(tmp_path, monkeypatch) -> None:
     source = tmp_path / "source"
     data = tmp_path / "data"
