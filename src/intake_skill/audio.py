@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import shutil
 import subprocess
@@ -33,7 +32,3 @@ def make_sample_audio(output: Path, seconds: float = 10.0) -> dict[str, object]:
     wave_output = output if output.suffix.lower() == ".wav" else output.with_suffix(".wav")
     write_wave(wave_output, seconds=seconds)
     return {"command": "make-sample-audio", "engine": "python-wave", "output_path": str(wave_output), "seconds": seconds}
-
-
-def dumps_summary(summary: dict[str, object]) -> str:
-    return json.dumps(summary, indent=2, sort_keys=True)

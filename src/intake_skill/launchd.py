@@ -19,6 +19,7 @@ from .cron import (
 
 LAUNCHD_LABEL = "com.intake-skill.scheduler"
 LAUNCHD_FILENAME = f"{LAUNCHD_LABEL}.plist"
+DEFAULT_LAUNCHD_CATCHUP_DAYS = 3
 
 
 def launch_agents_dir(home: Path | None = None) -> Path:
@@ -39,6 +40,7 @@ def build_program_arguments(
     from_email: str | None = None,
     transport: str = "gmail-api",
     smtp_user: str | None = None,
+    postprocess_engine: str = "codex",
 ) -> list[str]:
     if not to_email:
         raise ValueError("install-launchd requires a recipient email address")
@@ -46,6 +48,8 @@ def build_program_arguments(
         raise ValueError("launchd email transport must be gmail-api or smtp")
     if transport == "smtp" and not smtp_user:
         raise ValueError("smtp launchd delivery requires smtp user")
+    if postprocess_engine not in {"mock", "codex", "claude"}:
+        raise ValueError("launchd postprocess engine must be mock, codex, or claude")
     args = [
         str(repo_root / ".venv" / "bin" / "python"),
         "-m",
@@ -53,12 +57,16 @@ def build_program_arguments(
         "scheduled-run",
         "--date",
         "yesterday",
+        "--catchup-days",
+        str(DEFAULT_LAUNCHD_CATCHUP_DAYS),
         "--repo-root",
         str(repo_root),
         "--to",
         to_email,
         "--transport",
         transport,
+        "--postprocess-engine",
+        postprocess_engine,
     ]
     if smtp_user:
         args.extend(["--smtp-user", smtp_user])
@@ -73,11 +81,12 @@ def build_launchd_plist(
     from_email: str | None = None,
     transport: str = "gmail-api",
     smtp_user: str | None = None,
+    postprocess_engine: str = "codex",
 ) -> dict[str, Any]:
     logs_dir = repo_root / "logs"
     return {
         "Label": LAUNCHD_LABEL,
-        "ProgramArguments": build_program_arguments(repo_root, to_email, from_email=from_email, transport=transport, smtp_user=smtp_user),
+        "ProgramArguments": build_program_arguments(repo_root, to_email, from_email=from_email, transport=transport, smtp_user=smtp_user, postprocess_engine=postprocess_engine),
         "WorkingDirectory": str(repo_root),
         "EnvironmentVariables": {"PATH": CRON_PATH},
         "RunAtLoad": True,
@@ -111,14 +120,19 @@ def install_launchd(
     from_email: str | None = None,
     transport: str = "gmail-api",
     smtp_user: str | None = None,
+    postprocess_engine: str = "codex",
     current_crontab: str | None = None,
     plist_path: Path | None = None,
 ) -> dict[str, object]:
     if not to_email:
         raise ValueError("install-launchd requires --to or INTAKE_GMAIL_TO")
-    plist = build_launchd_plist(repo_root, to_email, from_email=from_email, transport=transport, smtp_user=smtp_user)
+    plist = build_launchd_plist(repo_root, to_email, from_email=from_email, transport=transport, smtp_user=smtp_user, postprocess_engine=postprocess_engine)
     path = plist_path or launchd_plist_path()
-    current = read_current_crontab() if current_crontab is None else current_crontab
+    current = (
+        ("" if dry_run else read_current_crontab())
+        if current_crontab is None
+        else current_crontab
+    )
     new_crontab, removed = _remove_managed_intake_cron(repo_root, current)
     cron_backup = backup_path(repo_root)
     summary: dict[str, object] = {
@@ -133,6 +147,7 @@ def install_launchd(
         "from_email": from_email,
         "transport": transport,
         "smtp_user": smtp_user,
+        "postprocess_engine": postprocess_engine,
         "removed_cron_lines": removed,
         "cron_backup_path": str(cron_backup),
         "plist": plist_text(plist),

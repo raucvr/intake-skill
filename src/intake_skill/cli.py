@@ -7,17 +7,21 @@ import shutil
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 from . import __version__
 from .archive import DEFAULT_CLOUD_DAYS, DEFAULT_HOT_DAYS, archive_day, run_retention
+from .asr import ASR_ENGINES, run_asr
 from .audio import make_sample_audio
-from .config import DEFAULT_GMAIL_CREDENTIALS, DEFAULT_GMAIL_TOKEN, DEFAULT_SMTP_KEYCHAIN_SERVICE, DEFAULT_SOURCE_DIR, load_config
+from .config import DEFAULT_GMAIL_CREDENTIALS, DEFAULT_GMAIL_TOKEN, DEFAULT_SMTP_KEYCHAIN_SERVICE, DEFAULT_SOURCE_DIR, IntakeConfig, load_config
 from .cron import append_cron, legacy_unmanaged_cron_lines, managed_cron_lines, managed_email_cron_lines, read_current_crontab, replace_managed_email_cron
 from .dashboard import serve_dashboard
 from .gmail_delivery import email_daily, gmail_auth, smtp_app_password_exists, store_smtp_app_password
 from .launchd import install_launchd, launchd_status, uninstall_launchd
+from .postprocess import POSTPROCESS_ENGINES, claude_agent_sdk_available, claude_auth_status, claude_cli_path, run_postprocess
 from .scheduler import run_day_pipeline, scheduled_run, scheduler_status
 from .sync import check_source_readable, sync_voice_memos
+from .util import validate_day
 
 
 def today() -> str:
@@ -34,6 +38,10 @@ def resolve_day(value: str | None, now: datetime | None = None) -> str | None:
     if normalized == "yesterday":
         return (current - timedelta(days=1)).strftime("%Y%m%d")
     if len(normalized) == 8 and normalized.isdigit():
+        try:
+            validate_day(normalized)
+        except ValueError:
+            raise ValueError(f"date {normalized} is not a real calendar day; expected YYYYMMDD, today, or yesterday") from None
         return normalized
     raise ValueError("date must be YYYYMMDD, today, or yesterday")
 
@@ -65,21 +73,21 @@ def build_parser() -> argparse.ArgumentParser:
     asr = subparsers.add_parser("asr", help="Transcribe one day of synced audio")
     add_common_paths(asr)
     asr.add_argument("--date", default="today", help="Day to transcribe as YYYYMMDD, today, or yesterday")
-    asr.add_argument("--engine", choices=["mock", "mlx"], default="mlx")
+    asr.add_argument("--engine", choices=ASR_ENGINES, default="mlx")
     asr.add_argument("--language", default="auto", help="ASR language hint: auto or a Qwen language name/code such as Chinese, English, or Japanese")
     asr.add_argument("--mock-text", default=None, help="Use this exact content for each mock transcript row")
 
     post = subparsers.add_parser("postprocess", help="Generate daily reports from a transcript")
     add_common_paths(post)
     post.add_argument("--date", default="today", help="Day to postprocess as YYYYMMDD, today, or yesterday")
-    post.add_argument("--engine", choices=["mock", "codex"], default="codex")
+    post.add_argument("--engine", choices=POSTPROCESS_ENGINES, default="codex")
 
     run_day = subparsers.add_parser("run-day", help="Run sync, ASR, and postprocess for one day")
     add_common_paths(run_day)
     run_day.add_argument("--date", default="today", help="Day to process as YYYYMMDD, today, or yesterday")
-    run_day.add_argument("--asr-engine", choices=["mock", "mlx"], default="mlx")
+    run_day.add_argument("--asr-engine", choices=ASR_ENGINES, default="mlx")
     run_day.add_argument("--asr-language", default="auto", help="ASR language hint: auto or a Qwen language name/code such as Chinese, English, or Japanese")
-    run_day.add_argument("--postprocess-engine", choices=["mock", "codex"], default="codex")
+    run_day.add_argument("--postprocess-engine", choices=POSTPROCESS_ENGINES, default="codex")
     run_day.add_argument("--mock-text", default=None, help="Use this exact content for mock ASR during run-day")
     run_day.add_argument("--dry-run-sync", action="store_true", help="Plan sync only; ASR and postprocess still run against existing data")
 
@@ -134,12 +142,13 @@ def build_parser() -> argparse.ArgumentParser:
     scheduled = subparsers.add_parser("scheduled-run", help="Run missed/due background process and email jobs")
     add_common_paths(scheduled)
     scheduled.add_argument("--date", default="yesterday", help="Day to process/email as YYYYMMDD, today, or yesterday")
+    scheduled.add_argument("--catchup-days", type=int, default=3, help="Process this many trailing days ending at --date; 1 disables the multi-day window")
     scheduled.add_argument("--process-after", default="03:00", help="Local time after which processing is due")
     scheduled.add_argument("--email-after", default="08:00", help="Local time after which email delivery is due")
     scheduled.add_argument("--force", action="store_true", help="Bypass schedule time gates while preserving per-day idempotency")
-    scheduled.add_argument("--asr-engine", choices=["mock", "mlx"], default="mlx")
+    scheduled.add_argument("--asr-engine", choices=ASR_ENGINES, default="mlx")
     scheduled.add_argument("--asr-language", default="auto")
-    scheduled.add_argument("--postprocess-engine", choices=["mock", "codex"], default="codex")
+    scheduled.add_argument("--postprocess-engine", choices=POSTPROCESS_ENGINES, default="codex")
     scheduled.add_argument("--mock-text", default=None)
     scheduled.add_argument("--to", default=None, help="Recipient email address. Default: INTAKE_GMAIL_TO")
     scheduled.add_argument("--from-email", default=None, help="From header. Default: INTAKE_GMAIL_FROM or recipient")
@@ -155,6 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     launchd.add_argument("--from-email", default=None, help="From header. Default: INTAKE_GMAIL_FROM or recipient")
     launchd.add_argument("--transport", choices=["gmail-api", "smtp"], default="gmail-api")
     launchd.add_argument("--smtp-user", default=None, help="Gmail SMTP login email. Default: INTAKE_SMTP_USER")
+    launchd.add_argument("--postprocess-engine", choices=POSTPROCESS_ENGINES, default="codex")
     launchd_mode = launchd.add_mutually_exclusive_group(required=True)
     launchd_mode.add_argument("--dry-run", action="store_true")
     launchd_mode.add_argument("--apply", action="store_true")
@@ -191,6 +201,7 @@ def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_
     source_access = check_source_readable(config.source_dir)
     launch = launchd_status(config.repo_root)
     scheduler = scheduler_status(config.repo_root)
+    claude_status = claude_auth_status()
     launch_args = launch.get("program_arguments", [])
     launch_smtp_user = None
     if isinstance(launch_args, list) and "--smtp-user" in launch_args:
@@ -223,6 +234,9 @@ def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "say_available": shutil.which("say") is not None,
         "codex_available": shutil.which("codex") is not None,
+        "claude_agent_sdk_available": claude_agent_sdk_available(),
+        "claude_cli_available": claude_cli_path() is not None,
+        "claude_logged_in": bool(claude_status["logged_in"]),
     }
     return {
         "command": "doctor",
@@ -236,146 +250,201 @@ def doctor_payload(source: str | None = None, data_dir: str | None = None, repo_
         "gmail_token": str(config.gmail_token),
         "launchd": launch,
         "scheduler": scheduler,
+        "claude": claude_status,
         "crontab_error": crontab_error,
         "checks": checks,
     }
 
 
+def _require_day(args: argparse.Namespace, command: str) -> str:
+    day = resolve_day(args.date)
+    if day is None:
+        raise ValueError(f"{command} requires a day")
+    return day
+
+
+def _cmd_doctor(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return doctor_payload(args.source, args.data_dir, args.repo_root, args.archive_dir)
+
+
+def _cmd_sync(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run, day=resolve_day(args.date))
+
+
+def _cmd_asr(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return run_asr(config.data_dir, _require_day(args, "asr"), engine=args.engine, mock_text=args.mock_text, language=args.language)
+
+
+def _cmd_postprocess(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return run_postprocess(config.data_dir, _require_day(args, "postprocess"), engine=args.engine)
+
+
+def _cmd_run_day(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return run_day_pipeline(
+        config,
+        _require_day(args, "run-day"),
+        asr_engine=args.asr_engine,
+        postprocess_engine=args.postprocess_engine,
+        asr_language=args.asr_language,
+        mock_text=args.mock_text,
+        dry_run_sync=args.dry_run_sync,
+        archive_dir_explicit=_archive_dir_explicit(args),
+    )
+
+
+def _cmd_archive_day(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return archive_day(config.data_dir, _require_day(args, "archive-day"), config.archive_dir, dry_run=args.dry_run, require_archive_parent=not _archive_dir_explicit(args))
+
+
+def _cmd_retention(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return run_retention(
+        config.data_dir,
+        config.source_dir,
+        config.archive_dir,
+        config.repo_root / "logs",
+        dry_run=not args.apply,
+        hot_days=args.hot_days,
+        cloud_days=args.cloud_days,
+    )
+
+
+def _cmd_install_cron(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return append_cron(config.repo_root, dry_run=args.dry_run)
+
+
+def _cmd_install_email_cron(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return replace_managed_email_cron(
+        config.repo_root,
+        dry_run=args.dry_run,
+        to_email=args.to or config.gmail_to,
+        from_email=args.from_email or config.gmail_from,
+        transport=args.transport,
+        smtp_user=args.smtp_user or config.smtp_user,
+    )
+
+
+def _cmd_gmail_auth(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    credentials = Path(args.credentials).expanduser().resolve() if args.credentials else config.gmail_credentials
+    token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
+    return gmail_auth(credentials, token)
+
+
+def _cmd_smtp_auth(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    if not args.password_stdin:
+        raise ValueError("smtp-auth requires --password-stdin")
+    password = sys.stdin.read()
+    return store_smtp_app_password(args.user, password, args.keychain_service)
+
+
+def _cmd_email_daily(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
+    return email_daily(
+        config.data_dir,
+        _require_day(args, "email-daily"),
+        to_email=args.to or config.gmail_to,
+        from_email=args.from_email or config.gmail_from,
+        token_path=token,
+        transport=args.transport,
+        smtp_user=args.smtp_user or config.smtp_user,
+        smtp_keychain_service=args.smtp_keychain_service or config.smtp_keychain_service,
+        dry_run=args.dry_run,
+        empty_day_notice=args.notify_empty,
+    )
+
+
+def _cmd_scheduled_run(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
+    return scheduled_run(
+        config,
+        _require_day(args, "scheduled-run"),
+        to_email=args.to or config.gmail_to,
+        from_email=args.from_email or config.gmail_from,
+        token_path=token,
+        transport=args.transport,
+        smtp_user=args.smtp_user or config.smtp_user,
+        smtp_keychain_service=args.smtp_keychain_service or config.smtp_keychain_service,
+        asr_engine=args.asr_engine,
+        postprocess_engine=args.postprocess_engine,
+        asr_language=args.asr_language,
+        mock_text=args.mock_text,
+        process_after=args.process_after,
+        email_after=args.email_after,
+        force=args.force,
+        email_dry_run=args.email_dry_run,
+        archive_dir_explicit=_archive_dir_explicit(args),
+        catchup_days=args.catchup_days,
+    )
+
+
+def _cmd_install_launchd(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return install_launchd(
+        config.repo_root,
+        dry_run=args.dry_run,
+        to_email=args.to or config.gmail_to,
+        from_email=args.from_email or config.gmail_from,
+        transport=args.transport,
+        smtp_user=args.smtp_user or config.smtp_user,
+        postprocess_engine=args.postprocess_engine,
+    )
+
+
+def _cmd_scheduler_status(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return {
+        "command": "scheduler-status",
+        "launchd": launchd_status(config.repo_root),
+        "scheduler": scheduler_status(config.repo_root),
+    }
+
+
+def _cmd_uninstall_launchd(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return uninstall_launchd(config.repo_root, dry_run=args.dry_run)
+
+
+def _cmd_dashboard(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    server = serve_dashboard(args.host, args.port, config=config)
+    return {"command": "dashboard", "url": server.url}
+
+
+def _cmd_make_sample_audio(config: IntakeConfig, args: argparse.Namespace) -> dict[str, object]:
+    return make_sample_audio(Path(args.output).expanduser().resolve(), seconds=args.seconds)
+
+
+CommandHandler = Callable[[IntakeConfig, argparse.Namespace], dict[str, object]]
+
+
+COMMAND_HANDLERS: dict[str, CommandHandler] = {
+    "doctor": _cmd_doctor,
+    "sync": _cmd_sync,
+    "asr": _cmd_asr,
+    "postprocess": _cmd_postprocess,
+    "run-day": _cmd_run_day,
+    "archive-day": _cmd_archive_day,
+    "retention": _cmd_retention,
+    "install-cron": _cmd_install_cron,
+    "install-email-cron": _cmd_install_email_cron,
+    "gmail-auth": _cmd_gmail_auth,
+    "smtp-auth": _cmd_smtp_auth,
+    "email-daily": _cmd_email_daily,
+    "scheduled-run": _cmd_scheduled_run,
+    "install-launchd": _cmd_install_launchd,
+    "scheduler-status": _cmd_scheduler_status,
+    "uninstall-launchd": _cmd_uninstall_launchd,
+    "dashboard": _cmd_dashboard,
+    "make-sample-audio": _cmd_make_sample_audio,
+}
+
+
 def run(args: argparse.Namespace) -> dict[str, object]:
+    handler = COMMAND_HANDLERS.get(args.command)
+    if handler is None:
+        raise ValueError(f"unsupported command: {args.command}")
     config = load_config(
         getattr(args, "source", None),
         getattr(args, "data_dir", None),
         getattr(args, "repo_root", None),
         getattr(args, "archive_dir", None),
     )
-    if args.command == "doctor":
-        return doctor_payload(args.source, args.data_dir, args.repo_root, args.archive_dir)
-    if args.command == "sync":
-        day = resolve_day(args.date)
-        return sync_voice_memos(config.source_dir, config.data_dir, dry_run=args.dry_run, day=day)
-    if args.command == "asr":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("asr requires a day")
-        return run_asr(config.data_dir, day, engine=args.engine, mock_text=args.mock_text, language=args.language)
-    if args.command == "postprocess":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("postprocess requires a day")
-        return run_postprocess(config.data_dir, day, engine=args.engine)
-    if args.command == "run-day":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("run-day requires a day")
-        return run_day_pipeline(
-            config,
-            day,
-            asr_engine=args.asr_engine,
-            postprocess_engine=args.postprocess_engine,
-            asr_language=args.asr_language,
-            mock_text=args.mock_text,
-            dry_run_sync=args.dry_run_sync,
-            archive_dir_explicit=_archive_dir_explicit(args),
-        )
-    if args.command == "archive-day":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("archive-day requires a day")
-        return archive_day(config.data_dir, day, config.archive_dir, dry_run=args.dry_run, require_archive_parent=not _archive_dir_explicit(args))
-    if args.command == "retention":
-        return run_retention(
-            config.data_dir,
-            config.source_dir,
-            config.archive_dir,
-            config.repo_root / "logs",
-            dry_run=not args.apply,
-            hot_days=args.hot_days,
-            cloud_days=args.cloud_days,
-        )
-    if args.command == "install-cron":
-        return append_cron(config.repo_root, dry_run=args.dry_run)
-    if args.command == "gmail-auth":
-        credentials = Path(args.credentials).expanduser().resolve() if args.credentials else config.gmail_credentials
-        token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
-        return gmail_auth(credentials, token)
-    if args.command == "email-daily":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("email-daily requires a day")
-        token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
-        return email_daily(
-            config.data_dir,
-            day,
-            to_email=args.to or config.gmail_to,
-            from_email=args.from_email or config.gmail_from,
-            token_path=token,
-            transport=args.transport,
-            smtp_user=args.smtp_user or config.smtp_user,
-            smtp_keychain_service=args.smtp_keychain_service or config.smtp_keychain_service,
-            dry_run=args.dry_run,
-            empty_day_notice=args.notify_empty,
-        )
-    if args.command == "smtp-auth":
-        if not args.password_stdin:
-            raise ValueError("smtp-auth requires --password-stdin")
-        password = sys.stdin.read()
-        return store_smtp_app_password(args.user, password, args.keychain_service)
-    if args.command == "install-email-cron":
-        return replace_managed_email_cron(
-            config.repo_root,
-            dry_run=args.dry_run,
-            to_email=args.to or config.gmail_to,
-            from_email=args.from_email or config.gmail_from,
-            transport=args.transport,
-            smtp_user=args.smtp_user or config.smtp_user,
-        )
-    if args.command == "scheduled-run":
-        day = resolve_day(args.date)
-        if day is None:
-            raise ValueError("scheduled-run requires a day")
-        token = Path(args.token).expanduser().resolve() if args.token else config.gmail_token
-        return scheduled_run(
-            config,
-            day,
-            to_email=args.to or config.gmail_to,
-            from_email=args.from_email or config.gmail_from,
-            token_path=token,
-            transport=args.transport,
-            smtp_user=args.smtp_user or config.smtp_user,
-            smtp_keychain_service=args.smtp_keychain_service or config.smtp_keychain_service,
-            asr_engine=args.asr_engine,
-            postprocess_engine=args.postprocess_engine,
-            asr_language=args.asr_language,
-            mock_text=args.mock_text,
-            process_after=args.process_after,
-            email_after=args.email_after,
-            force=args.force,
-            email_dry_run=args.email_dry_run,
-            archive_dir_explicit=_archive_dir_explicit(args),
-        )
-    if args.command == "install-launchd":
-        return install_launchd(
-            config.repo_root,
-            dry_run=args.dry_run,
-            to_email=args.to or config.gmail_to,
-            from_email=args.from_email or config.gmail_from,
-            transport=args.transport,
-            smtp_user=args.smtp_user or config.smtp_user,
-        )
-    if args.command == "scheduler-status":
-        return {
-            "command": "scheduler-status",
-            "launchd": launchd_status(config.repo_root),
-            "scheduler": scheduler_status(config.repo_root),
-        }
-    if args.command == "uninstall-launchd":
-        return uninstall_launchd(config.repo_root, dry_run=args.dry_run)
-    if args.command == "dashboard":
-        server = serve_dashboard(args.host, args.port, config=config)
-        return {"command": "dashboard", "url": server.url}
-    if args.command == "make-sample-audio":
-        return make_sample_audio(Path(args.output).expanduser().resolve(), seconds=args.seconds)
-    raise ValueError(f"unsupported command: {args.command}")
+    return handler(config, args)
 
 
 def main(argv: list[str] | None = None) -> int:
