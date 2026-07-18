@@ -8,10 +8,23 @@ from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pytest
+
 from intake_skill.config import IntakeConfig
 
 
 dashboard = importlib.import_module("intake_skill.dashboard")
+
+
+def test_dashboard_rejects_impossible_dates_and_hides_invalid_day_dirs(tmp_path) -> None:
+    data = tmp_path / "data"
+    (data / "20260512").mkdir(parents=True)
+    (data / "20261345").mkdir()
+
+    with pytest.raises(ValueError, match="not a real calendar day"):
+        dashboard._validate_day("20261345")
+
+    assert [item["day"] for item in dashboard._day_summaries(data)] == ["20260512"]
 
 
 def test_collect_status_reports_days_and_cron(monkeypatch, tmp_path) -> None:
@@ -177,3 +190,35 @@ def test_post_requires_dashboard_token(monkeypatch, tmp_path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_audio_duration_cache_probes_unchanged_files_once(monkeypatch, tmp_path) -> None:
+    probes: list[str] = []
+    monkeypatch.setattr(dashboard, "_probe_audio_duration", lambda path: probes.append(str(path)) or 12.5)
+    audio = tmp_path / "20260512_0930_watch.m4a"
+    audio.write_bytes(b"original-audio")
+
+    first = dashboard._audio_duration_seconds(audio)
+    second = dashboard._audio_duration_seconds(audio)
+
+    assert first == 12.5
+    assert second == 12.5
+    assert len(probes) == 1
+
+
+def test_audio_duration_cache_invalidates_when_file_changes(monkeypatch, tmp_path) -> None:
+    durations = iter([12.5, 99.0])
+    probes: list[str] = []
+
+    def fake_probe(path):  # noqa: ANN001
+        probes.append(str(path))
+        return next(durations)
+
+    monkeypatch.setattr(dashboard, "_probe_audio_duration", fake_probe)
+    audio = tmp_path / "20260512_0930_watch.m4a"
+    audio.write_bytes(b"original-audio")
+
+    assert dashboard._audio_duration_seconds(audio) == 12.5
+    audio.write_bytes(b"replaced-with-a-much-longer-recording")
+    assert dashboard._audio_duration_seconds(audio) == 99.0
+    assert len(probes) == 2

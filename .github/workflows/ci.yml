@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package with dev extras
+        run: python -m pip install -e '.[dev]'
+      - name: Run offline unit and CLI tests
+        run: python -m pytest tests --ignore=tests/bdd -q
+      - name: Run executable Gherkin acceptance scenarios
+        run: python -m pytest tests/bdd -q
+
+  typecheck:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install package with dev and gmail extras
+        run: python -m pip install -e '.[dev,gmail]'
+      - name: Pyright on package sources
+        run: npx --yes pyright@1.1.402 --pythonpath "$(which python)" src

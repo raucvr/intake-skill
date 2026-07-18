@@ -20,6 +20,9 @@ gmail = [
     "google-auth-httplib2>=0.2",
     "google-auth-oauthlib>=1.0",
 ]
+claude = [
+    "claude-agent-sdk>=0.2.107",
+]
 
 [project.scripts]
 intake-skill = "intake_skill.cli:main"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ from intake_skill.archive import archive_day, run_retention
 from intake_skill.cli import doctor_payload
 from intake_skill.config import IntakeConfig
 from intake_skill.gmail_delivery import build_daily_email, build_empty_day_email, daily_html_path, validate_gmail_credentials_file
-from intake_skill.scheduler import lock_path, scheduled_run, state_path
+from intake_skill.scheduler import lock_path, scheduled_run, scheduler_status, state_path
 from intake_skill.sync import sync_voice_memos
 
 
@@ -173,7 +174,11 @@ def broken_postprocess(ctx: dict[str, Any], monkeypatch) -> None:
 def active_scheduler_lock(ctx: dict[str, Any]) -> None:
     path = lock_path(Path(ctx["repo"]))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"pid": os.getpid(), "created_at": "2026-05-13T08:59:00"}), encoding="utf-8")
+    handle = path.open("w+", encoding="utf-8")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    handle.write(json.dumps({"pid": os.getpid(), "created_at": "2026-05-13T08:59:00"}))
+    handle.flush()
+    ctx["lock_handle"] = handle
 
 
 @given("a dead process left a stale scheduler lock")
@@ -194,7 +199,7 @@ def service_account_credentials(ctx: dict[str, Any]) -> None:
 
 @given("an old source Voice Memo has a verified archive of its intake copy")
 def old_source_memo_with_archive(ctx: dict[str, Any]) -> None:
-    day = "20250401"
+    day = "20250701"
     source_memo = Path(ctx["source"]) / f"{day} 093000-AA11.m4a"
     source_memo.write_bytes(b"source-audio")
     day_dir = Path(ctx["data"]) / day
@@ -260,12 +265,19 @@ def run_codex_with_stub(ctx: dict[str, Any], monkeypatch) -> None:
     from intake_skill.postprocess import run_codex_postprocess
 
     captured: dict[str, Any] = {}
+    day = str(ctx["day"])
+    day_dir = Path(ctx["data"]) / day
 
-    def fake_run(command, cwd, check):  # noqa: ANN001
+    def fake_run(command, cwd, check, timeout):  # noqa: ANN001
         captured["command"] = command
+        meetings = day_dir / "meetings"
+        meetings.mkdir(parents=True, exist_ok=True)
+        (day_dir / f"daily_{day}.md").write_text(f"# Daily Intake {day}\n", encoding="utf-8")
+        (day_dir / f"daily_{day}.html").write_text("<!doctype html><html></html>\n", encoding="utf-8")
+        (meetings / f"meeting_{day}.md").write_text("# Meeting\n", encoding="utf-8")
 
     monkeypatch.setattr("intake_skill.postprocess.subprocess.run", fake_run)
-    ctx["codex_summary"] = run_codex_postprocess(Path(ctx["data"]), str(ctx["day"]))
+    ctx["codex_summary"] = run_codex_postprocess(Path(ctx["data"]), day)
     ctx["codex_command"] = captured["command"]
 
 
@@ -356,7 +368,7 @@ def assert_second_sync_skips(ctx: dict[str, Any]) -> None:
     counts = second["counts"]
     assert counts["copy"] == 0 and counts["convert"] == 0
     assert counts["skip"] >= 1
-    assert all(item["reason"] == "destination exists" for item in second["items"])
+    assert all(item["reason"] == "destination verified by source ownership" for item in second["items"])
 
 
 @then(parsers.parse('exactly one audio file exists for day "{day}"'))
@@ -465,13 +477,20 @@ def assert_codex_command_shape(ctx: dict[str, Any]) -> None:
 
 @then("the run is refused because the scheduler lock is active")
 def assert_lock_refusal(ctx: dict[str, Any]) -> None:
-    assert ctx["lock_error"] is not None
-    assert "scheduler lock is active" in ctx["lock_error"]
+    try:
+        assert ctx["lock_error"] is not None
+        assert "scheduler lock is active" in ctx["lock_error"]
+    finally:
+        handle = ctx["lock_handle"]
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 @then("the scheduler lock is released")
 def assert_lock_released(ctx: dict[str, Any]) -> None:
-    assert not lock_path(Path(ctx["repo"])).exists()
+    path = lock_path(Path(ctx["repo"]))
+    assert path.exists()
+    assert scheduler_status(Path(ctx["repo"]))["lock_active"] is False
 
 
 @then("both jobs are skipped as not yet due")

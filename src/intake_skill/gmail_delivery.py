@@ -9,6 +9,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from .util import validate_day
+
 
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 GMAIL_SCOPES = [GMAIL_SEND_SCOPE]
@@ -274,6 +276,7 @@ def email_daily(
     dry_run: bool = False,
     empty_day_notice: bool = False,
 ) -> dict[str, object]:
+    validate_day(day)
     if not to_email:
         raise ValueError("email-daily requires --to or INTAKE_GMAIL_TO")
     report_path = daily_html_path(data_dir, day)

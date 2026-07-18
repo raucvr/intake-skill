@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import shlex
 import subprocess
 from datetime import datetime
@@ -239,7 +238,3 @@ def remove_managed_cron(repo_root: Path, dry_run: bool = False, current: str | N
     path.write_text(existing, encoding="utf-8")
     subprocess.run(["crontab", "-"], input=new_crontab, text=True, check=True)
     return summary
-
-
-def dumps_summary(summary: dict[str, object]) -> str:
-    return json.dumps(summary, indent=2, sort_keys=True)

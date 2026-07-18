@@ -2,6 +2,39 @@
 
 ## Changelog
 
+### 2026-07-17
+
+- Reconciled both independent improvement branches on top of origin commit `7588f3d`. The merged version keeps the optimization branch's catch-up automation, timeout handling, CI, and broad regression suite together with the reliability branch's explicit dispatch structure, split dashboard UI, shared utilities, and safety-oriented Gherkin contract.
+- Completed an adversarial data-safety pass: sync now persists destination ownership before publication, refuses duplicate source identities and unowned legacy overwrites, stages audio outside day directories, detects source drift immediately before publish, validates QTA audio streams and duration, and writes manifests with fsync-backed atomic replacement.
+- Sync, ASR, archive, and retention now share the data lock. Archive rejects transient working files, symlinks, undeclared files, path escapes, empty audio manifests, and hash mismatches; retention requires and rechecks proof for each audio immediately before deletion. Voice Memos source cleanup remains manual-only.
+- A final independent counterexample pass tightened containment further: manifest audio destinations must belong to their exact source candidate set; sync, ASR, archive, and retention reject symlink or escaping day directories; and ASR now holds the shared data lock so retention cannot remove an in-progress segment tree.
+- The final race-safety pass removed path-based media writes: sync copy/QTA conversion and ASR splitting write through exclusive open descriptors, bind staging and segment publication to directory/file identities, and never replace a destination that appeared concurrently. ASR transcript and metadata publication now applies the same staging/destination identity checks instead of replacing a pathname blindly. Retention quarantines candidates before rechecking hashes or planned inode identities, preserves concurrent replacements, and restores or reports quarantined data when purge fails.
+- Scheduler catch-up now checkpoints every completed process/email step, briefly retries lock acquisition when a read-only status probe races it, and applies one strict calendar-date validator across CLI and dashboard paths.
+- Final merged validation: ordinary pytest passed with 158 tests and executable Gherkin passed with 45 scenarios (203 total); pinned Pyright reported 0 errors; all 16 package modules parsed with the Python 3.10 grammar; and `git diff --check` passed.
+- Fixed two CLI wiring defects introduced with the Claude engine work: `install-email-cron` crashed with `'Namespace' object has no attribute 'postprocess_engine'` because the engine kwarg was added to the wrong dispatch branch, and `install-launchd --postprocess-engine claude` silently installed a codex LaunchAgent because the CLI never passed the parsed engine into `install_launchd`. Added `cli.main`-level smoke tests for both commands so parser-only coverage cannot hide dispatch regressions again.
+- Hardened postprocessing: the codex engine now verifies the daily Markdown, daily HTML, and meeting-note outputs after the subprocess exits (matching the Claude engine) so a clean exit without reports fails loudly, and both live engines abort after `INTAKE_POSTPROCESS_TIMEOUT_SECONDS` (default 3600) so a hung engine cannot hold the scheduler lock through the 08:00 trigger.
+- Made sync copies atomic: copy and `.qta` conversion write through exclusive descriptors in the private `.sync_staging/` tree, verify content, and publish without replacing concurrent destinations; stale temporaries are cleaned before rebuilds, and a truncated destination left by an interrupted earlier run is rebuilt instead of being skipped as complete.
+- Scheduler hardening: `scheduled-run` gained a `--catchup-days` window (CLI default 3, LaunchAgent plist pins `--catchup-days 3`) that walks trailing days oldest-first to heal multi-day shutdown gaps without repeating completed days, keeping the empty-day notice scoped to the primary day; a retention failure after successful processing now records a warning step instead of erasing the day's success; an email that was only planned by a dry run no longer suppresses later real delivery.
+- Dashboard efficiency: audio durations are cached by path, size, and mtime so the 15-second status poll no longer respawns ffprobe for every unchanged `.m4a` across recent days.
+- Code health: removed the five unused `dumps_summary` helpers, moved `pid_is_running` into the shared utility module for dashboard use while scheduler ownership relies on `flock`, pointed `codex_template_path` at `config.package_root`, and fixed the `dict[str, object]` narrowing errors in `archive.py`/`scheduler.py` so `pyright src` reports zero errors.
+- Added GitHub Actions CI (`.github/workflows/ci.yml`): macOS runners execute the offline pytest suite, the executable Gherkin scenarios, and `pyright src`.
+- Added `features/intake_optimization.feature` with 14 executable Gherkin acceptance scenarios (pytest-bdd) covering the CLI wiring fixes, codex output verification, sync atomicity and interruption recovery, postprocess timeout with lock release, retention-failure isolation, dry-run versus real email state, multi-day catch-up, and dashboard duration caching.
+- Validation update: `python -m pytest -q` passed with 126 tests; `pytest tests/bdd -q` passed with 40 executable Gherkin scenarios; `npx pyright src` reported 0 errors; live dry-run QA confirmed `install-email-cron` works again and `install-launchd --postprocess-engine claude` writes `--postprocess-engine claude` plus `--catchup-days 3` into the plist.
+
+### 2026-06-23
+
+- Added optional Claude Agent SDK postprocessing through `postprocess --engine claude`, `run-day --postprocess-engine claude`, and `scheduled-run --postprocess-engine claude`, while keeping Codex as the default postprocessing path.
+- Added a `claude` optional dependency extra, `doctor` checks for SDK/CLI/login state, local Claude CLI selection for subscription-backed use, restricted Claude SDK tools to `Read`, `Write`, and `Edit`, and verified generated daily/meeting outputs before reporting Claude postprocess success.
+- Added LaunchAgent install support for `--postprocess-engine claude`, plus offline tests and docs covering Claude setup, subscription login, API-key boundary, and generated artifact contracts.
+
+### 2026-06-17
+
+- Fixed direct `asr` and `postprocess` CLI execution after local deployment exposed missing imports for `run_asr` and `run_postprocess`; `run-day` and scheduler paths already imported those helpers through the scheduler.
+- Added CLI smoke coverage that runs the mock ASR and mock postprocess engines end to end through `cli.main`, so parser-only coverage cannot miss direct subcommand wiring regressions.
+- Local deployment validation installed `.venv` with dev, Qwen ASR, and Gmail extras; added a project-local `ffmpeg` shim through `imageio-ffmpeg`; `python -m pytest -q` passed with 94 tests; synthetic `.m4a` validation completed sync, real MLX Qwen3 ASR, Codex postprocess, archive verification, and retention dry-run.
+- Fixed long-recording ASR segment temp filenames to keep a `.m4a` suffix; ffmpeg could not infer an output format from names like `.part0000.m4a.tmp.PID` during full local Voice Memo processing.
+- Added conservative MLX ASR resume from partial metadata so interrupted all-day recordings skip already completed segment indices and continue writing the same `speaker,content` transcript contract.
+
 ### 2026-06-16
 
 - Diagnosed a live missed report for 20260615: the 08:00 email job ran but skipped because `daily_20260615.html` did not exist, the LaunchAgent was not installed yet, and the Mac Voice Memos local database did not show the 20260615 Apple Watch recording until VoiceMemos.app was opened.
@@ -110,3 +143,7 @@
 - Apple Voice Memos iCloud sync is lazy on Mac: a recording can exist on Watch/iPhone but be absent from the Mac Voice Memos database and source folder until VoiceMemos.app is opened and sync catches up.
 - All-day ASR needs intermediate artifacts. A single long `transcribe()` call can spend more than an hour in MLX generation without writing a transcript, which is operationally indistinguishable from a hang and makes overnight email deadlines brittle.
 - Checkpoint files need atomic writes. If a long ASR run is interrupted while creating reusable segment files, the next run must not mistake a partial audio file for valid cached work.
+- Deployment smoke tests should execute user-facing subcommands, not just parser construction and lower-level helpers, because missing CLI imports can leave tested functionality unreachable.
+- Partial transcript checkpoints are only operationally useful when the next run can skip completed work. Segment metadata should include enough stable identifiers to resume without reprocessing hours of already-transcribed audio.
+- Subscription-backed SDK integrations need an explicit local-auth diagnostic. Installing the Python package is separate from `claude auth login`, and the operator should see that distinction in `doctor` before a live postprocess run fails.
+- Optional live AI engines should share the same file artifact contract as the default engine and verify those files after the model run, because a successful agent session alone does not prove the daily report was materialized.

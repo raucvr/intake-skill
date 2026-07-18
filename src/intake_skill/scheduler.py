@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
+import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, TextIO
 
 from .archive import archive_day, run_retention
 from .asr import audio_files_for_day, run_asr
@@ -14,10 +17,13 @@ from .cron import DEFAULT_EMAIL_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME, validate_s
 from .gmail_delivery import email_daily
 from .postprocess import run_postprocess
 from .sync import sync_voice_memos
+from .util import validate_day
 
 
 SCHEDULER_STATE = "scheduler_state.json"
 SCHEDULER_LOCK = "intake_scheduler.lock"
+LOCK_PROBE_RETRY_SECONDS = 0.25
+LOCK_PROBE_RETRY_INTERVAL_SECONDS = 0.01
 
 
 def state_path(repo_root: Path) -> Path:
@@ -37,6 +43,8 @@ def _read_state(path: Path) -> dict[str, object]:
         return {"version": 1, "days": {}}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {"version": 1, "days": {}, "state_error": "state file is not readable"}
     except json.JSONDecodeError:
         return {"version": 1, "days": {}, "state_error": "state file is not valid JSON"}
     if not isinstance(payload, dict):
@@ -55,6 +63,11 @@ def _write_state(path: Path, state: dict[str, object]) -> None:
     tmp.replace(path)
 
 
+def _checkpoint_state(path: Path, state: dict[str, object], now: datetime | None = None) -> None:
+    state["updated_at"] = _now_iso(now)
+    _write_state(path, state)
+
+
 def _day_entry(state: dict[str, object], day: str) -> dict[str, object]:
     days = state.setdefault("days", {})
     if not isinstance(days, dict):
@@ -69,10 +82,10 @@ def _day_entry(state: dict[str, object], day: str) -> dict[str, object]:
 
 def _job_entry(state: dict[str, object], day: str, job: str) -> dict[str, object]:
     entry = _day_entry(state, day)
-    job_state = entry.setdefault(job, {})
+    job_state = entry.get(job)
     if not isinstance(job_state, dict):
-        entry[job] = {}
-        job_state = entry[job]
+        job_state = {}
+        entry[job] = job_state
     return job_state
 
 
@@ -85,13 +98,24 @@ def _process_done(state: dict[str, object], day: str) -> bool:
     return _status(state, day, "process") == "success"
 
 
-def _email_done(state: dict[str, object], day: str) -> bool:
-    return _status(state, day, "email") in {"sent", "planned"}
+def _email_done(state: dict[str, object], day: str, email_dry_run: bool) -> bool:
+    job_state = _job_entry(state, day, "email")
+    status = str(job_state.get("status") or "")
+    if status == "sent":
+        return True
+    if status != "planned":
+        return False
+    summary = job_state.get("summary")
+    planned_by_dry_run = isinstance(summary, dict) and bool(summary.get("dry_run"))
+    if planned_by_dry_run and not email_dry_run:
+        return False
+    return True
 
 
 def _update_job(state: dict[str, object], day: str, job: str, status: str, summary: dict[str, object], now: datetime | None = None) -> None:
     job_state = _job_entry(state, day, job)
-    attempts = int(job_state.get("attempts", 0) or 0)
+    raw_attempts = job_state.get("attempts", 0)
+    attempts = int(raw_attempts) if isinstance(raw_attempts, int | float) else 0
     job_state.update(
         {
             "status": status,
@@ -111,7 +135,9 @@ def _safe_summary(value: object) -> object:
         safe: dict[str, object] = {}
         allowed = {
             "audio_count",
+            "auth",
             "attachment_filename",
+            "cli_path",
             "command",
             "counts",
             "day",
@@ -125,13 +151,16 @@ def _safe_summary(value: object) -> object:
             "metadata_path",
             "output_dir",
             "output_path",
+            "outputs",
             "reason",
             "report_path",
             "row_count",
             "schedule_time",
+            "session_id",
             "status",
             "subject",
             "to",
+            "total_cost_usd",
             "transport",
         }
         for key, item in value.items():
@@ -153,39 +182,50 @@ def _safe_summary(value: object) -> object:
     return str(value)
 
 
-def _pid_is_running(pid: int) -> bool:
+def _try_acquire_kernel_lock(handle: TextIO) -> bool:
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EAGAIN}:
+            return False
+        raise
     return True
+
+
+def _lock_metadata_pid(handle: TextIO) -> int | None:
+    try:
+        handle.seek(0)
+        payload = json.load(handle)
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    pid = payload.get("pid")
+    return pid if isinstance(pid, int) and pid > 0 else None
 
 
 @contextmanager
 def scheduler_lock(repo_root: Path) -> Iterator[None]:
     path = lock_path(repo_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    while True:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        deadline = time.monotonic() + LOCK_PROBE_RETRY_SECONDS
+        while not _try_acquire_kernel_lock(handle):
+            if time.monotonic() >= deadline:
+                pid = _lock_metadata_pid(handle)
+                detail = f" for pid {pid}" if pid is not None else ""
+                raise RuntimeError(f"scheduler lock is active{detail}")
+            time.sleep(LOCK_PROBE_RETRY_INTERVAL_SECONDS)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                pid = int(payload.get("pid", 0))
-            except (OSError, ValueError, json.JSONDecodeError, TypeError):
-                pid = 0
-            if pid and _pid_is_running(pid):
-                raise RuntimeError(f"scheduler lock is active for pid {pid}")
-            path.unlink(missing_ok=True)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps({"pid": os.getpid(), "created_at": _now_iso()}, sort_keys=True))
-        yield
-    finally:
-        path.unlink(missing_ok=True)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps({"pid": os.getpid(), "created_at": _now_iso()}, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _time_due(schedule_time: str, now: datetime, force: bool) -> bool:
@@ -210,7 +250,10 @@ def _archive_step(config: IntakeConfig, day: str, archive_dir_explicit: bool) ->
 def _retention_step(config: IntakeConfig, archive_summary: dict[str, object], now: datetime | None = None) -> dict[str, object]:
     if archive_summary.get("status") != "verified":
         return {"command": "retention", "status": "skipped", "reason": "archive did not verify"}
-    return run_retention(config.data_dir, config.source_dir, config.archive_dir, config.repo_root / "logs", dry_run=False, now=now)
+    try:
+        return run_retention(config.data_dir, config.source_dir, config.archive_dir, config.repo_root / "logs", dry_run=False, now=now)
+    except Exception as exc:
+        return {"command": "retention", "status": "warning", "reason": "retention failed; local audio was kept", "error": str(exc)}
 
 
 def run_day_pipeline(
@@ -224,6 +267,7 @@ def run_day_pipeline(
     archive_dir_explicit: bool = False,
     now: datetime | None = None,
 ) -> dict[str, object]:
+    validate_day(day)
     sync_summary = sync_voice_memos(config.source_dir, config.data_dir, dry_run=dry_run_sync, day=day, refresh_source=not dry_run_sync)
     if not audio_files_for_day(config.data_dir, day):
         skipped = {"command": "skip", "status": "skipped", "day": day, "reason": "no audio files for day", "audio_count": 0}
@@ -260,76 +304,90 @@ def scheduled_run(
     force: bool = False,
     email_dry_run: bool = False,
     archive_dir_explicit: bool = False,
+    catchup_days: int = 1,
     now: datetime | None = None,
 ) -> dict[str, object]:
+    validate_day(day)
+    if catchup_days < 1 or catchup_days > 31:
+        raise ValueError("catchup-days must be between 1 and 31")
     current = now or datetime.now()
+    target = datetime.strptime(day, "%Y%m%d")
+    window = [(target - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(catchup_days - 1, -1, -1)]
     path = state_path(config.repo_root)
     with scheduler_lock(config.repo_root):
         state = _read_state(path)
         steps: list[dict[str, object]] = []
         status = "ok"
 
-        if _time_due(process_after, current, force):
-            if _process_done(state, day):
-                steps.append({"command": "process", "status": "skipped", "reason": "already processed", "day": day})
+        for window_day in window:
+            day_failed = False
+            if _time_due(process_after, current, force):
+                if _process_done(state, window_day):
+                    steps.append({"command": "process", "status": "skipped", "reason": "already processed", "day": window_day})
+                else:
+                    try:
+                        process_summary = run_day_pipeline(
+                            config,
+                            window_day,
+                            asr_engine=asr_engine,
+                            postprocess_engine=postprocess_engine,
+                            asr_language=asr_language,
+                            mock_text=mock_text,
+                            archive_dir_explicit=archive_dir_explicit,
+                            now=current,
+                        )
+                        process_status = _process_status(process_summary)
+                        _update_job(state, window_day, "process", process_status, process_summary, now=now)
+                        _checkpoint_state(path, state, now=now)
+                        steps.append({"command": "process", "status": process_status, "day": window_day, "summary": _safe_summary(process_summary)})
+                    except Exception as exc:
+                        status = "error"
+                        day_failed = True
+                        error_summary: dict[str, object] = {"command": "process", "status": "error", "day": window_day, "error": str(exc)}
+                        _update_job(state, window_day, "process", "error", error_summary, now=now)
+                        _checkpoint_state(path, state, now=now)
+                        steps.append(error_summary)
             else:
-                try:
-                    process_summary = run_day_pipeline(
-                        config,
-                        day,
-                        asr_engine=asr_engine,
-                        postprocess_engine=postprocess_engine,
-                        asr_language=asr_language,
-                        mock_text=mock_text,
-                        archive_dir_explicit=archive_dir_explicit,
-                        now=current,
-                    )
-                    process_status = _process_status(process_summary)
-                    _update_job(state, day, "process", process_status, process_summary, now=now)
-                    steps.append({"command": "process", "status": process_status, "summary": _safe_summary(process_summary)})
-                except Exception as exc:
-                    status = "error"
-                    error_summary = {"command": "process", "status": "error", "day": day, "error": str(exc)}
-                    _update_job(state, day, "process", "error", error_summary, now=now)
-                    steps.append(error_summary)
-        else:
-            steps.append({"command": "process", "status": "skipped", "reason": f"not due until {process_after}", "day": day})
+                steps.append({"command": "process", "status": "skipped", "reason": f"not due until {process_after}", "day": window_day})
 
-        if status != "error" and _time_due(email_after, current, force):
-            if _email_done(state, day):
-                steps.append({"command": "email", "status": "skipped", "reason": "already sent", "day": day})
-            else:
-                try:
-                    email_summary = email_daily(
-                        config.data_dir,
-                        day,
-                        to_email=to_email,
-                        from_email=from_email,
-                        token_path=token_path,
-                        transport=transport,
-                        smtp_user=smtp_user,
-                        smtp_keychain_service=smtp_keychain_service,
-                        dry_run=email_dry_run,
-                        empty_day_notice=_status(state, day, "process") == "skipped",
-                    )
-                    email_status = str(email_summary.get("status", "unknown"))
-                    _update_job(state, day, "email", email_status, email_summary, now=now)
-                    steps.append({"command": "email", "status": email_status, "summary": _safe_summary(email_summary)})
-                except Exception as exc:
-                    status = "error"
-                    error_summary = {"command": "email", "status": "error", "day": day, "error": str(exc)}
-                    _update_job(state, day, "email", "error", error_summary, now=now)
-                    steps.append(error_summary)
-        elif status != "error":
-            steps.append({"command": "email", "status": "skipped", "reason": f"not due until {email_after}", "day": day})
+            if not day_failed and _time_due(email_after, current, force):
+                if _email_done(state, window_day, email_dry_run):
+                    steps.append({"command": "email", "status": "skipped", "reason": "already sent", "day": window_day})
+                else:
+                    try:
+                        email_summary = email_daily(
+                            config.data_dir,
+                            window_day,
+                            to_email=to_email,
+                            from_email=from_email,
+                            token_path=token_path,
+                            transport=transport,
+                            smtp_user=smtp_user,
+                            smtp_keychain_service=smtp_keychain_service,
+                            dry_run=email_dry_run,
+                            empty_day_notice=window_day == day and _status(state, window_day, "process") == "skipped",
+                        )
+                        email_status = str(email_summary.get("status", "unknown"))
+                        _update_job(state, window_day, "email", email_status, email_summary, now=now)
+                        _checkpoint_state(path, state, now=now)
+                        steps.append({"command": "email", "status": email_status, "day": window_day, "summary": _safe_summary(email_summary)})
+                    except Exception as exc:
+                        status = "error"
+                        email_error_summary: dict[str, object] = {"command": "email", "status": "error", "day": window_day, "error": str(exc)}
+                        _update_job(state, window_day, "email", "error", email_error_summary, now=now)
+                        _checkpoint_state(path, state, now=now)
+                        steps.append(email_error_summary)
+            elif not day_failed:
+                steps.append({"command": "email", "status": "skipped", "reason": f"not due until {email_after}", "day": window_day})
 
-        state["updated_at"] = _now_iso(now)
-        _write_state(path, state)
+        _checkpoint_state(path, state, now=now)
 
     return {
         "command": "scheduled-run",
         "status": status,
         "day": day,
+        "days": window,
+        "catchup_days": catchup_days,
         "force": force,
         "process_after": process_after,
         "email_after": email_after,
@@ -344,23 +402,32 @@ def scheduler_status(repo_root: Path) -> dict[str, object]:
     state = _read_state(path)
     days = state.get("days") if isinstance(state.get("days"), dict) else {}
     latest_days = sorted(days.keys(), reverse=True)[:7] if isinstance(days, dict) else []
+    lock_exists = lock.exists()
     lock_active = False
     lock_pid = None
-    if lock.exists():
+    lock_error = None
+    if lock_exists:
         try:
-            payload = json.loads(lock.read_text(encoding="utf-8"))
-            lock_pid = int(payload.get("pid", 0))
-            lock_active = bool(lock_pid and _pid_is_running(lock_pid))
-        except (OSError, ValueError, json.JSONDecodeError, TypeError):
-            lock_active = True
+            with lock.open("r+", encoding="utf-8") as handle:
+                metadata_pid = _lock_metadata_pid(handle)
+                if _try_acquire_kernel_lock(handle):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                else:
+                    lock_active = True
+                    lock_pid = metadata_pid
+        except FileNotFoundError:
+            lock_exists = False
+        except OSError as exc:
+            lock_error = str(exc)
     return {
         "state_path": str(path),
         "state_exists": path.exists(),
         "updated_at": state.get("updated_at"),
         "latest_days": latest_days,
         "lock_path": str(lock),
-        "lock_exists": lock.exists(),
+        "lock_exists": lock_exists,
         "lock_active": lock_active,
         "lock_pid": lock_pid,
+        "lock_error": lock_error,
         "days": {day: days[day] for day in latest_days} if isinstance(days, dict) else {},
     }
